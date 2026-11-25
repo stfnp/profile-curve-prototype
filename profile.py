@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
-profile_chain.py -- prototype of a sequential profile curve built from constraints.
+profile.py -- a sequential profile curve built from segments and constraints.
 
 The profile is built outwards, one segment at a time. Each segment starts at the
 end of its predecessor and carries constraints that may only reference segments
-already solved.
+already solved. See example.py for a worked profile.
 
 Segment types
     line        straight
@@ -819,77 +819,3 @@ def plot(results, error, title, filename=None):
     fig.tight_layout()
     if filename:
         fig.savefig(filename, dpi=130)
-
-
-# =============================================================================
-# Example
-# =============================================================================
-
-if __name__ == "__main__":
-    # A recurve-like limb, built outwards from the handle. Units are arbitrary (cm).
-    # No segment declares its continuity -- it is inferred from the constraints.
-    START = State(x=0.0, y=0.0, theta=np.radians(0.0), kappa=0.0)
-
-    LIMB = [
-        Segment("line", {"length": 8.0}, name="fade"),
-        # reach x = 30 while the tangent turns to -8 deg  (2 constraints -> 1 arc, exact)
-        Segment("transition", {"x": 30.0, "angle": -8.0}, name="working"),
-        # constant curvature continues for 12 units       (1 constraint  -> inherited)
-        Segment("arc", {"length": 12.0}, name="arc"),
-        # curvature back to zero, 4 units below the end of the working section
-        Segment("transition", {"kappa": 0.0, "y": lambda h: h[1].end.y - 4.0}, name="reflex"),
-        # recurve: point, tip angle and a flat tip curvature (4 -> 2 arcs, exact, still G2)
-        Segment("transition", {"x": 62.0, "y": -2.0, "angle": 55.0, "kappa": 0.0},
-                name="recurve"),
-        # short straight tip -- G2 now, because the recurve ran the curvature out
-        Segment("line", {"length": 3.0}, name="tip"),
-    ]
-
-    results, error = solve_chain(START, LIMB)
-    print("Example limb:")
-    report(results, error)
-    plot(results, error, "Sequential profile (continuity inferred, transitions up to "
-         f"{MAX_ARCS} clothoid arcs)", "profile_chain.png")
-
-    # Under-determined transitions: the shape objective picks the rest
-    print("\nUnder-determined transitions (surplus DOF -> minimum bending energy):")
-    under = {
-        "only a length (should stay near the inherited curvature)":
-            [Segment("arc", {"radius": 25.0, "length": 6.0}, name="arc"),
-             Segment("transition", {"length": 10.0}, name="free")],
-        "point + angle, curvature free at the end":
-            [Segment("transition", {"x": 20.0, "y": 6.0, "angle": 40.0}, name="free")],
-        "point, angle, end curvature and length (5 constraints -> 3 arcs)":
-            [Segment("transition", {"x": 20.0, "y": 6.0, "angle": 40.0,
-                                    "kappa": 0.05, "length": 24.0}, name="free")],
-    }
-    for label, segs in under.items():
-        print(f"  {label}:")
-        res, err = solve_chain(START, segs)
-        report(res, err)
-
-    # A few deliberately bad inputs, to show the error messages
-    print("\nError handling:")
-    bad_cases = {
-        "point outside the reachable wedge":
-            [Segment("transition", {"x": 1.0, "y": 3.0}, start="G2")],
-        "x out of reach for the given end angle":
-            [Segment("transition", {"x": -5.0, "angle": 30.0}, start="G2")],
-        "wrong number of constraints for an arc":
-            [Segment("arc", {"length": 5.0, "angle": 10.0}, start="G2")],
-        "G2 line after a curved segment":
-            [Segment("arc", {"radius": 20.0, "length": 5.0}),
-             Segment("line", {"length": 5.0}, start="G2")],
-        "a transition with no constraint at all":
-            [Segment("transition", {})],
-    }
-    for label, segs in bad_cases.items():
-        res, err = solve_chain(START, segs)
-        if err:
-            print(f"  {label}:\n      segment {err[0]}: {err[1]}")
-        else:
-            print(f"  {label}:\n      no error -- the ladder found a solution "
-                  f"({len(pieces(res))} arc(s), total length "
-                  f"{sum(p.L for p in pieces(res)):.4f})")
-
-    plt.show()
