@@ -791,7 +791,7 @@ def report(results, error):
         print(f"!! segment {error[0]} failed: {error[1]}")
 
 
-def plot(results, error, title, filename=None):
+def plot(results, error, title):
     fig, (ax, axk) = plt.subplots(2, 1, figsize=(10, 8),
                                   gridspec_kw=dict(height_ratios=[2.2, 1]))
     ps = pieces(results)
@@ -817,5 +817,3 @@ def plot(results, error, title, filename=None):
     axk.axhline(0, color="k", lw=0.6); axk.grid(True, alpha=0.3)
     axk.set_xlabel("arc length s"); axk.set_ylabel("curvature k")
     fig.tight_layout()
-    if filename:
-        fig.savefig(filename, dpi=130)

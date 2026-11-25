@@ -36,7 +36,6 @@ def limb():
     ]
     return start, segments
 
-
 # Transitions with fewer constraints than degrees of freedom: the shape objective
 # (minimum bending energy) picks the rest.
 UNDER_DETERMINED = {
@@ -69,14 +68,12 @@ BAD_CASES = {
         [Segment("transition", {})],
 }
 
-
 def main():
     start, segments = limb()
     results, error = solve_chain(start, segments)
     print("Example limb:")
     report(results, error)
-    plot(results, error, "Sequential profile (continuity inferred, transitions up to "
-         f"{MAX_ARCS} clothoid arcs)", "profile.png")
+    plot(results, error, "Sequential profile")
 
     print("\nUnder-determined transitions (surplus DOF -> minimum bending energy):")
     origin = State(0.0, 0.0, 0.0, 0.0)
@@ -95,7 +92,6 @@ def main():
                   f"{sum(p.L for p in pieces(res)):.4f})")
 
     plt.show()
-
 
 if __name__ == "__main__":
     main()
