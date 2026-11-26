@@ -1,97 +1,79 @@
 #!/usr/bin/env python3
 """
-example.py -- worked profiles built with profile.py.
+example_g1.py -- the limb profile written in the G1 scheme (profile_g1.py).
 
-Shows the three things the solver does with a constraint set: solve it exactly,
-fill in the surplus degrees of freedom when it is under-determined, and explain
-itself when it cannot be met at all.
+Every segment takes exactly as many constraints as it has degrees of freedom:
+line 1, arc 2, spiral 3. Curvature is free at every node, so where the profile
+should stay G2 it says so explicitly with a lambda that reads the previous
+segment's end curvature.
 """
 
 import numpy as np
 import matplotlib.pyplot as plt
 
-from profile import MAX_ARCS, Segment, State, pieces, plot, report, solve_chain
+from profile_g1 import Segment, State, plot, report, solve_chain
+
+# curvature continuity, written as an ordinary constraint
+CONTINUE_K = lambda h: h[-1].k1
 
 
 def limb():
-    """A recurve-like limb, built outwards from the handle. Units are arbitrary (cm).
-
-    No segment declares its continuity -- it is inferred from the constraints.
-    """
+    """The same recurve-like limb as example.py, in the G1 scheme."""
     start = State(x=0.0, y=0.0, theta=np.radians(0.0), kappa=0.0)
     segments = [
         Segment("line", {"length": 8.0}, name="fade"),
-        # reach x = 30 while the tangent turns to -8 deg  (2 constraints -> 1 arc, exact)
-        Segment("transition", {"x": 30.0, "angle": -8.0}, name="working"),
-        # constant curvature continues for 12 units       (1 constraint  -> inherited)
-        Segment("arc", {"length": 12.0}, name="arc"),
-        # curvature back to zero, 4 units below the end of the working section
-        Segment("transition", {"kappa": 0.0, "y": lambda h: h[1].end.y - 4.0},
-                name="reflex"),
-        # recurve: point, tip angle and a flat tip curvature (4 -> 2 arcs, exact, still G2)
-        Segment("transition", {"x": 62.0, "y": -2.0, "angle": 55.0, "kappa": 0.0},
-                name="recurve"),
-        # short straight tip -- G2 now, because the recurve ran the curvature out
+        Segment("spiral", {"kappa_start": 0.0, "x": 30.0, "angle": -8.0}, name="working"),
+        Segment("arc", {"kappa": CONTINUE_K, "length": 12.0}, name="arc"),
+        Segment("spiral", {"kappa_start": CONTINUE_K, "kappa": 0.0, "y": lambda h: h[1].end.y - 4.0}, name="reflex"),
+        Segment("spiral", {"x": 62.0, "y": -2.0, "angle": 55.0}, name="recurve"),
         Segment("line", {"length": 3.0}, name="tip"),
     ]
     return start, segments
 
-# Transitions with fewer constraints than degrees of freedom: the shape objective
-# (minimum bending energy) picks the rest.
-UNDER_DETERMINED = {
-    "only a length (should stay near the inherited curvature)":
-        [Segment("arc", {"radius": 25.0, "length": 6.0}, name="arc"),
-         Segment("transition", {"length": 10.0}, name="free")],
-    "point + angle, curvature free at the end":
-        [Segment("transition", {"x": 20.0, "y": 6.0, "angle": 40.0}, name="free")],
-    # The length asked for here is out of reach with the start curvature inherited
-    # (three arcs top out near 21.7), so the ladder escalates to a rung that allows
-    # a curvature jump. The jump is reported rather than hidden.
-    "point, angle, end curvature and a length that forces a jump":
-        [Segment("transition", {"x": 20.0, "y": 6.0, "angle": 40.0,
-                                "kappa": 0.05, "length": 24.0}, name="free")],
+
+# One of each solver path, to show the three cases of the (L, dtheta, A) system.
+SOLVER_PATHS = {
+    "3 linear -> explicit":
+        [Segment("spiral", {"length": 10.0, "turn": 25.0, "kappa": 0.05}, name="s")],
+    "2 linear -> 1D root":
+        [Segment("arc", {"kappa": 0.03, "x": 20.0}, name="a")],
+    "1 linear -> 2D root (G1 Hermite)":
+        [Segment("spiral", {"x": 18.0, "y": 7.0, "angle": 35.0}, name="s")],
 }
 
-# Deliberately bad inputs, to show the error messages. Some of these are reachable
-# after the ladder escalates past a single clothoid -- that is reported too.
 BAD_CASES = {
-    "point outside the reachable wedge":
-        [Segment("transition", {"x": 1.0, "y": 3.0}, start="G2")],
-    "x out of reach for the given end angle":
-        [Segment("transition", {"x": -5.0, "angle": 30.0}, start="G2")],
-    "wrong number of constraints for an arc":
-        [Segment("arc", {"length": 5.0, "angle": 10.0}, start="G2")],
-    "G2 line after a curved segment":
-        [Segment("arc", {"radius": 20.0, "length": 5.0}),
-         Segment("line", {"length": 5.0}, start="G2")],
-    "a transition with no constraint at all":
-        [Segment("transition", {})],
+    "too few constraints for a spiral":
+        [Segment("spiral", {"length": 10.0, "turn": 25.0})],
+    "too many constraints for an arc":
+        [Segment("arc", {"length": 5.0, "turn": 10.0, "kappa": 0.1})],
+    "kappa_start on an arc":
+        [Segment("arc", {"kappa_start": 0.1, "length": 5.0})],
+    "x behind the start, with the length already fixed":
+        [Segment("spiral", {"length": 5.0, "turn": 10.0, "x": -20.0})],
 }
+
 
 def main():
     start, segments = limb()
-    results, error = solve_chain(start, segments)
-    print("Example limb:")
-    report(results, error)
-    plot(results, error, "Sequential profile")
+    solved, error = solve_chain(start, segments)
+    print("Example limb, G1 scheme (line 1 / arc 2 / spiral 3 constraints):")
+    report(solved, error)
+    plot(solved, error, "G1 profile -- curvature free at every node")
 
-    print("\nUnder-determined transitions (surplus DOF -> minimum bending energy):")
     origin = State(0.0, 0.0, 0.0, 0.0)
-    for label, segs in UNDER_DETERMINED.items():
+    print("\nOne of each solver path:")
+    for label, segs in SOLVER_PATHS.items():
         print(f"  {label}:")
         report(*solve_chain(origin, segs))
 
     print("\nError handling:")
     for label, segs in BAD_CASES.items():
-        res, err = solve_chain(origin, segs)
-        if err:
-            print(f"  {label}:\n      segment {err[0]}: {err[1]}")
-        else:
-            print(f"  {label}:\n      no error -- the ladder found a solution "
-                  f"({len(pieces(res))} arc(s), total length "
-                  f"{sum(p.L for p in pieces(res)):.4f})")
+        _, err = solve_chain(origin, segs)
+        print(f"  {label}:\n      " +
+              (f"segment {err[0]}: {err[1]}" if err else "no error"))
 
     plt.show()
+
 
 if __name__ == "__main__":
     main()
