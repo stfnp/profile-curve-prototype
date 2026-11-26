@@ -1,0 +1,220 @@
+#!/usr/bin/env python3
+"""
+constraints.py -- declarative constraints for profile.py.
+
+A constraint says one thing:
+
+    <quantity> of this segment, measured against <reference node>, is <value>
+
+and it lowers onto the callable constraints that profile.py already understands,
+so the solver is untouched.
+
+Nodes
+    A chain of n segments has n + 1 nodes. Node i is the end of segment i - 1 and
+    the start of segment i. Node 0 is the start State of the whole profile.
+
+References -- only three forms
+    START           node 0, the datum of the whole profile
+    PREV            this segment's own start node
+    "<name>"        the end node of the segment with that name; it must already
+                    be solved, i.e. appear earlier in the chain
+
+    There is no absolute frame: every quantity is a difference against its
+    reference node. With the usual start State (origin, theta = 0, kappa = 0),
+    a reference of START reproduces plain absolute values -- and moving or
+    rotating the start State carries the whole profile with it.
+
+Quantities (default reference in brackets)
+    length            [PREV]   arc length from the reference node to the END of
+                               this segment. With PREV that is just this
+                               segment's own length; with START it is the total
+                               length of the profile so far, so a segment can be
+                               told to end at a given overall length.
+    angle             [START]  tangent angle. With PREV this is the turn.
+    x, y              [START]  coordinates, in world axes.
+    curvature         [START]  curvature at the END node of this segment.
+    curvature_start   [START]  curvature at the START node of this segment, on
+                               this segment's side of it. Against PREV it is
+                               therefore the curvature JUMP at that node, so
+                               C("curvature_start", 0.0, PREV) means "stay G2".
+
+Degrees of freedom -- a segment takes exactly as many constraints as it has
+    line 1, arc 2, spiral 3.
+
+Values
+    A value is a number, or a callable f(solved) -> float receiving the segments
+    solved so far. The reference offset is applied on top of whatever it returns,
+    so C("y", f, START) with the usual datum is the raw escape hatch.
+"""
+
+from dataclasses import dataclass, field
+from typing import Callable, Union
+
+import numpy as np
+
+import profile as _profile
+from profile import State  # re-exported for convenience
+
+
+class _Ref:
+    """Sentinel for a node reference that is not a segment name."""
+
+    def __init__(self, label):
+        self.label = label
+
+    def __repr__(self):
+        return self.label
+
+
+START = _Ref("START")
+PREV = _Ref("PREV")
+
+Value = Union[float, Callable]
+
+
+# quantity -> (solver key, default reference)
+QUANTITIES = {
+    "length":          ("length",      PREV),
+    "angle":           ("angle",       START),
+    "x":               ("x",           START),
+    "y":               ("y",           START),
+    "curvature":       ("kappa",       START),
+    "curvature_start": ("kappa_start", START),
+}
+
+DOF = {"line": 1, "arc": 2, "spiral": 3}
+
+ALLOWED = {
+    "line":   {"length", "x", "y"},
+    "arc":    {"length", "angle", "curvature", "x", "y"},
+    "spiral": {"length", "angle", "curvature", "curvature_start", "x", "y"},
+}
+
+
+def _a(kind):
+    return ("an " if kind[0] in "aeiou" else "a ") + kind
+
+
+@dataclass
+class Constraint:
+    quantity: str
+    value: Value
+    reference: Union[_Ref, str] = None      # None -> the quantity's default
+
+@dataclass
+class Segment:
+    kind: str                               # "line", "arc", "spiral"
+    constraints: list = field(default_factory=list)
+    name: str = ""
+
+
+class ProfileError(Exception):
+    """A constraint that cannot be lowered: bad quantity, reference or count."""
+
+    def __init__(self, index, message):
+        super().__init__(message)
+        self.index = index
+
+
+# =============================================================================
+# Node lookup, at solve time
+# =============================================================================
+
+def _node_state(solved, q, start):
+    """State at node q, given the segments solved so far."""
+    return start if q == 0 else solved[q - 1].end
+
+
+def _node_s(solved, q):
+    """Arc length from node 0 to node q."""
+    return float(sum(solved[j].L for j in range(q)))
+
+
+# =============================================================================
+# Lowering
+# =============================================================================
+
+def _node_index(ref, i, names, quantity):
+    """Which node does `ref` denote, for the segment at index i?"""
+    if ref is START:
+        return 0
+    if ref is PREV:
+        return i
+    if isinstance(ref, str):
+        if ref not in names:
+            raise ProfileError(i, f"{quantity!r} references segment {ref!r}, "
+                                  f"which does not exist")
+        j = names[ref]
+        if j >= i:
+            raise ProfileError(i, f"{quantity!r} references segment {ref!r}, which is "
+                                  "not solved yet -- a constraint can only look back")
+        return j + 1
+    raise ProfileError(i, f"{quantity!r} has reference {ref!r}; use START, PREV "
+                          "or the name of an earlier segment")
+
+
+def _lower(con, i, names, start):
+    """One Constraint -> (solver key, callable(history) -> float)."""
+    key, default = QUANTITIES[con.quantity]
+    q = _node_index(con.reference if con.reference is not None else default,
+                    i, names, con.quantity)
+
+    if callable(con.value):
+        val = con.value
+    else:
+        val = lambda h, v=float(con.value): v
+
+    if con.quantity == "length":
+        # arc length from node q to the end of this segment, minus what is
+        # already covered between node q and this segment's start node
+        return key, lambda h: val(h) + _node_s(h, q) - _node_s(h, i)
+    if con.quantity == "angle":
+        return key, lambda h: val(h) + np.degrees(_node_state(h, q, start).theta)
+    if con.quantity == "x":
+        return key, lambda h: val(h) + _node_state(h, q, start).x
+    if con.quantity == "y":
+        return key, lambda h: val(h) + _node_state(h, q, start).y
+    return key, lambda h: val(h) + _node_state(h, q, start).kappa
+
+
+def compile_segments(start, segments):
+    """Declarative segments -> profile.Segment with callable constraints."""
+    names = {}
+    for j, seg in enumerate(segments):
+        if seg.name:
+            if seg.name in names:
+                raise ProfileError(j, f"duplicate segment name {seg.name!r}")
+            names[seg.name] = j
+
+    out = []
+    for i, seg in enumerate(segments):
+        if seg.kind not in DOF:
+            raise ProfileError(i, f"unknown segment type {seg.kind!r} "
+                                  "(line, arc or spiral)")
+        lowered = {}
+        for con in seg.constraints:
+            if con.quantity not in QUANTITIES:
+                raise ProfileError(i, f"unknown quantity {con.quantity!r}; "
+                                      f"known: {sorted(QUANTITIES)}")
+            if con.quantity not in ALLOWED[seg.kind]:
+                raise ProfileError(i, f"{con.quantity!r} is not a quantity of "
+                                      f"{_a(seg.kind)}; allowed: "
+                                      f"{sorted(ALLOWED[seg.kind])}")
+            key, fn = _lower(con, i, names, start)
+            if key in lowered:
+                raise ProfileError(i, f"{con.quantity!r} is constrained twice")
+            lowered[key] = fn
+        if len(lowered) != DOF[seg.kind]:
+            raise ProfileError(i, f"{_a(seg.kind)} takes exactly {DOF[seg.kind]} "
+                                  f"constraint(s), but {len(lowered)} were given")
+        out.append(_profile.Segment(seg.kind, lowered, seg.name))
+    return out
+
+
+def solve_profile(start, segments, max_turn_deg=_profile.MAX_TURN_DEG):
+    """Compile and solve. Returns (solved, error) exactly like solve_chain."""
+    try:
+        compiled = compile_segments(start, segments)
+    except ProfileError as e:
+        return [], (e.index, str(e))
+    return _profile.solve_chain(start, compiled, max_turn_deg)
