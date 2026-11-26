@@ -153,11 +153,32 @@ def _node_index(ref, i, names, quantity):
                           "or the name of an earlier segment")
 
 
+@dataclass
+class Lowered:
+    """A constraint with its reference resolved -- what the solver and the
+    annotator both work from."""
+    quantity: str
+    key: str                 # the solver's own constraint key
+    value: Value             # as declared: a number or f(solved) -> float
+    ref_node: int            # node index the quantity is measured against
+    ref_label: str           # "START", "PREV" or the segment name
+    at_node: int             # node the quantity belongs to
+    fn: Callable             # f(solved) -> the value the solver wants
+
+    def realized(self, solved):
+        """The declared value, with any callable evaluated."""
+        return float(self.value(solved)) if callable(self.value) else float(self.value)
+
+
 def _lower(con, i, names, start):
-    """One Constraint -> (solver key, callable(history) -> float)."""
+    """One Constraint -> one Lowered."""
     key, default = QUANTITIES[con.quantity]
-    q = _node_index(con.reference if con.reference is not None else default,
-                    i, names, con.quantity)
+    ref = con.reference if con.reference is not None else default
+    q = _node_index(ref, i, names, con.quantity)
+    label = ref.label if isinstance(ref, _Ref) else ref
+    # curvature_start belongs to this segment's start node, everything else to
+    # its end node
+    at = i if con.quantity == "curvature_start" else i + 1
 
     if callable(con.value):
         val = con.value
@@ -167,18 +188,20 @@ def _lower(con, i, names, start):
     if con.quantity == "length":
         # arc length from node q to the end of this segment, minus what is
         # already covered between node q and this segment's start node
-        return key, lambda h: val(h) + _node_s(h, q) - _node_s(h, i)
-    if con.quantity == "angle":
-        return key, lambda h: val(h) + np.degrees(_node_state(h, q, start).theta)
-    if con.quantity == "x":
-        return key, lambda h: val(h) + _node_state(h, q, start).x
-    if con.quantity == "y":
-        return key, lambda h: val(h) + _node_state(h, q, start).y
-    return key, lambda h: val(h) + _node_state(h, q, start).kappa
+        fn = lambda h: val(h) + _node_s(h, q) - _node_s(h, i)
+    elif con.quantity == "angle":
+        fn = lambda h: val(h) + np.degrees(_node_state(h, q, start).theta)
+    elif con.quantity == "x":
+        fn = lambda h: val(h) + _node_state(h, q, start).x
+    elif con.quantity == "y":
+        fn = lambda h: val(h) + _node_state(h, q, start).y
+    else:
+        fn = lambda h: val(h) + _node_state(h, q, start).kappa
+    return Lowered(con.quantity, key, con.value, q, label, at, fn)
 
 
-def compile_segments(start, segments):
-    """Declarative segments -> profile.Segment with callable constraints."""
+def plan(start, segments):
+    """Resolve every constraint. Returns one list of Lowered per segment."""
     names = {}
     for j, seg in enumerate(segments):
         if seg.name:
@@ -191,7 +214,7 @@ def compile_segments(start, segments):
         if seg.kind not in DOF:
             raise ProfileError(i, f"unknown segment type {seg.kind!r} "
                                   "(line, arc or spiral)")
-        lowered = {}
+        lowered, seen = [], set()
         for con in seg.constraints:
             if con.quantity not in QUANTITIES:
                 raise ProfileError(i, f"unknown quantity {con.quantity!r}; "
@@ -200,15 +223,22 @@ def compile_segments(start, segments):
                 raise ProfileError(i, f"{con.quantity!r} is not a quantity of "
                                       f"{_a(seg.kind)}; allowed: "
                                       f"{sorted(ALLOWED[seg.kind])}")
-            key, fn = _lower(con, i, names, start)
-            if key in lowered:
+            low = _lower(con, i, names, start)
+            if low.key in seen:
                 raise ProfileError(i, f"{con.quantity!r} is constrained twice")
-            lowered[key] = fn
+            seen.add(low.key)
+            lowered.append(low)
         if len(lowered) != DOF[seg.kind]:
             raise ProfileError(i, f"{_a(seg.kind)} takes exactly {DOF[seg.kind]} "
                                   f"constraint(s), but {len(lowered)} were given")
-        out.append(_profile.Segment(seg.kind, lowered, seg.name))
+        out.append(lowered)
     return out
+
+
+def compile_segments(start, segments):
+    """Declarative segments -> profile.Segment with callable constraints."""
+    return [_profile.Segment(seg.kind, {l.key: l.fn for l in p}, seg.name)
+            for seg, p in zip(segments, plan(start, segments))]
 
 
 def solve_profile(start, segments, max_turn_deg=_profile.MAX_TURN_DEG):

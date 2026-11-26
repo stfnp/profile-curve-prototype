@@ -443,3 +443,4 @@ def plot(solved, error, title, filename=None):
     fig.tight_layout()
     if filename:
         fig.savefig(filename, dpi=130)
+    return fig, ax, axk
