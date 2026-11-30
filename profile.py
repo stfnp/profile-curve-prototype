@@ -142,6 +142,33 @@ def max_turn(k0, k1, L):
     return max(cand)
 
 
+# --- array versions of the two above, for the scans in _solve --------------
+# The searches evaluate thousands of candidate (L, k0, k1) triples; doing that
+# one Python call at a time dominates the solve time.
+
+def end_points(st, k0, k1, L):
+    """End points of many arcs at once. Same quadrature as evaluate()."""
+    k0, k1, L = (np.asarray(v, dtype=float) for v in (k0, k1, L))
+    dk = (k1 - k0) / L
+    ss = L[:, None] * _U[None, :]
+    th = st.theta + k0[:, None] * ss + 0.5 * dk[:, None] * ss**2
+    return (st.x + L * (np.cos(th) @ _W),
+            st.y + L * (np.sin(th) @ _W),
+            st.theta + k0 * L + 0.5 * dk * L**2)
+
+
+def max_turns(k0, k1, L):
+    """max_turn() over arrays."""
+    k0, k1, L = (np.asarray(v, dtype=float) for v in (k0, k1, L))
+    diff = k1 - k0
+    out = np.abs(0.5 * (k0 + k1) * L)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        s = np.where(diff != 0.0, -k0 * L / diff, np.nan)
+        inner = np.isfinite(s) & (s > 0.0) & (s < L)
+        peak = np.abs(k0 * s + 0.5 * diff / L * s**2)
+    return np.where(inner, np.maximum(out, peak), out)
+
+
 # =============================================================================
 # Constraints
 # =============================================================================
@@ -253,6 +280,25 @@ def _unpack(u, ref):
     return L, (u[1] - u[2]) / L, (u[1] + u[2]) / L
 
 
+def _scan(st, us, ref, box_lo, box_hi, max_turn_rad):
+    """End coordinates for many candidate (L/ref, dtheta, A) rows at once.
+
+    Rows outside the search box, with a non-positive length, or turning past the
+    limit come back as NaN -- exactly the rows the scalar in_box()/valid() pair
+    rejects one at a time.
+    """
+    us = np.atleast_2d(us)
+    ok = (np.all(us >= box_lo - 1e-12, axis=1) & np.all(us <= box_hi + 1e-12, axis=1)
+          & np.all(np.isfinite(us), axis=1))
+    L = us[:, 0] * ref
+    ok &= L > 0.0
+    Ls = np.where(ok, L, 1.0)
+    k0, k1 = (us[:, 1] - us[:, 2]) / Ls, (us[:, 1] + us[:, 2]) / Ls
+    ok &= max_turns(k0, k1, Ls) <= max_turn_rad * (1.0 + 1e-9)
+    x, y, _ = end_points(st, k0, k1, Ls)
+    return np.where(ok, x, np.nan), np.where(ok, y, np.nan)
+
+
 def _solve(seg, st, lin, pos, ref, max_turn_rad):
     box_lo = np.array([L_MIN, -max_turn_rad, -A_MAX])
     box_hi = np.array([L_MAX, max_turn_rad, A_MAX])
@@ -310,8 +356,8 @@ def _solve(seg, st, lin, pos, ref, max_turn_rad):
         at = lambda t: u_p + t * nvec
         f = lambda t: coord(at(t), which) - target
 
-        vals = np.array([f(t) if (in_box(at(t)) and valid(at(t))) else np.nan
-                         for t in ts])
+        vals = _scan(st, u_p + ts[:, None] * nvec[None, :], ref, box_lo, box_hi,
+                     max_turn_rad)[0 if which == "x" else 1] - target
         roots = []
         for i in range(len(ts) - 1):
             if np.isfinite(vals[i]) and np.isfinite(vals[i + 1]):
@@ -342,13 +388,15 @@ def _solve(seg, st, lin, pos, ref, max_turn_rad):
         x, y, _ = end_point(st, k0, k1, L)
         return [(x - xt) / d, (y - yt) / d]
 
-    grid = []
-    for a in np.linspace(t_lo[0], t_hi[0], N_GRID):
-        for bb in np.linspace(t_lo[1], t_hi[1], N_GRID):
-            u = at((a, bb))
-            if in_box(u) and valid(u):
-                grid.append((np.linalg.norm(res((a, bb))), a, bb))
-    grid.sort()
+    A, B = np.meshgrid(np.linspace(t_lo[0], t_hi[0], N_GRID),
+                       np.linspace(t_lo[1], t_hi[1], N_GRID), indexing="ij")
+    tv = np.stack([A.ravel(), B.ravel()], axis=1)
+    gx, gy = _scan(st, u_p + tv @ N, ref, box_lo, box_hi, max_turn_rad)
+    norms = np.hypot((gx - xt) / d, (gy - yt) / d)          # NaN where invalid
+    keep = np.isfinite(norms)
+    order = np.lexsort((tv[keep, 1], tv[keep, 0], norms[keep]))
+    grid = [(norms[keep][j], tv[keep][j, 0], tv[keep][j, 1]) for j in order]
+
     sols, best = [], None
     for _, a, bb in grid[:25]:
         r = least_squares(res, [a, bb], bounds=(t_lo, t_hi),
@@ -359,6 +407,11 @@ def _solve(seg, st, lin, pos, ref, max_turn_rad):
         if nrm < 1e-10 and valid(at(r.x)):
             sols.append(r.x)
     if not sols:
+        if best is None:        # the grid found nothing valid to start from
+            raise SegmentError(f"end point ({xt:.4g}, {yt:.4g}) not reachable with "
+                               f"{[r[4] for r in lin]}; no valid curve at all "
+                               f"within the {np.degrees(max_turn_rad):.0f} deg "
+                               "turn limit")
         u = at(best[1])
         L, k0, k1 = _unpack(u, ref) if u[0] > 0 else (0.0, 0.0, 0.0)
         txt = ""
