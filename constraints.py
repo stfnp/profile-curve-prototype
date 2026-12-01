@@ -241,6 +241,37 @@ def compile_segments(start, segments):
             for seg, p in zip(segments, plan(start, segments))]
 
 
+def measure(quantity, reference, i, segments, start, solved):
+    """The value (quantity, reference) needs in order to reproduce the geometry
+    currently solved for segment i.
+
+    Re-seeding a slot with this when its quantity or reference is changed makes
+    the swap shape-preserving: the other constraints are untouched and the system
+    is square, so the shape in front of the user is still a solution. It is also
+    the "freeze" operation -- moving a constraint from a named node to START with
+    this value keeps the geometry and drops the dependency.
+    """
+    if quantity not in QUANTITIES:
+        raise ProfileError(i, f"unknown quantity {quantity!r}")
+    names = {s.name: j for j, s in enumerate(segments) if s.name}
+    ref = reference if reference is not None else QUANTITIES[quantity][1]
+    q = _node_index(ref, i, names, quantity)
+    at = i if quantity == "curvature_start" else i + 1
+
+    if quantity == "length":
+        return _node_s(solved, at) - _node_s(solved, q)
+    here, there = _node_state(solved, at, start), _node_state(solved, q, start)
+    if quantity == "angle":
+        return float(np.degrees(here.theta - there.theta))
+    if quantity == "x":
+        return here.x - there.x
+    if quantity == "y":
+        return here.y - there.y
+    if quantity == "curvature":
+        return solved[at - 1].k1 - there.kappa
+    return solved[at].k0 - there.kappa          # curvature_start
+
+
 def solve_profile(start, segments, max_turn_deg=_profile.MAX_TURN_DEG):
     """Compile and solve. Returns (solved, error) exactly like solve_chain."""
     try:

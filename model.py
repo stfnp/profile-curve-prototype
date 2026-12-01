@@ -18,11 +18,23 @@ insertion valid on the spot and disturbs the existing profile as little as the
 model allows.
 """
 
+
 from dataclasses import replace
 
-from constraints import PREV, Constraint, Segment, State, solve_profile
+from constraints import (ALLOWED, DOF, PREV, Constraint, Segment, State,
+                         measure, solve_profile)
 
 KINDS = ("line", "arc", "spiral")
+
+# When a type change needs extra slots, fill them in this order. The first entry
+# is the degree of freedom the type actually gains -- an arc gains its own
+# curvature over a line, a spiral gains an independent start curvature over an
+# arc -- so measuring that one off the current geometry keeps the shape.
+PAD_ORDER = {
+    "line":   ("length", "x", "y"),
+    "arc":    ("curvature", "length", "angle", "x", "y"),
+    "spiral": ("curvature_start", "curvature", "length", "angle", "x", "y"),
+}
 DEFAULT_LENGTH = 20.0        # for the very first segment, in model units
 
 
@@ -64,9 +76,24 @@ class ProfileModel:
             n += 1
         return f"{kind}{n}"
 
-    def _snapshot(self):
-        # constraints are never mutated in place, so sharing them is safe
-        return [replace(s, constraints=list(s.constraints)) for s in self.segments]
+    def _commit(self, candidate, what="edit"):
+        """Solve `candidate` and adopt it only if the whole profile solves.
+
+        Nothing is mutated until the solve has succeeded, so there is no broken
+        intermediate state and nothing to roll back; a refused edit costs one
+        solve, not two. Undo and redo hold already-solved states, so stepping
+        through history does not solve at all.
+        """
+        solved, error = solve_profile(self.start, candidate)
+        if error is not None:
+            i, msg = error
+            where = candidate[i].name or f"#{i}" if i < len(candidate) else "?"
+            return f"{what} refused: segment {i} ({where}) does not solve -- {msg}"
+        self._undo.append((list(self.segments), self.solved))
+        self._redo.clear()          # a fresh edit invalidates the redo history
+        self.segments, self.solved, self.error = candidate, solved, None
+        self._notify()
+        return None
 
     # ---- building a segment ----------------------------------------------
 
@@ -94,23 +121,59 @@ class ProfileModel:
     def insert(self, index, segment):
         """Insert at `index`. Returns None, or a message if the profile broke."""
         index = max(0, min(index, len(self.segments)))
-        before = self._snapshot()
-        self.segments.insert(index, segment)
-        self.solve()
-        if self.error is not None:
-            i, msg = self.error
-            where = (self.segments[i].name or f"#{i}") if i < len(self.segments) else "?"
-            self.segments = before
-            self.solve()
-            self._notify()
-            return f"insert refused: segment {i} ({where}) no longer solves -- {msg}"
-        self._undo.append(before)
-        self._redo.clear()          # a fresh edit invalidates the redo history
-        self._notify()
-        return None
+        candidate = self.segments[:index] + [segment] + self.segments[index:]
+        return self._commit(candidate, "insert")
 
     def append(self, segment):
         return self.insert(len(self.segments), segment)
+
+    def _with_segment(self, i, seg):
+        return self.segments[:i] + [seg] + self.segments[i + 1:]
+
+    def _with_constraints(self, i, cons):
+        return self._with_segment(i, replace(self.segments[i], constraints=cons))
+
+    # ---- editing one slot -------------------------------------------------
+
+    def set_value(self, i, slot, value):
+        cons = list(self.segments[i].constraints)
+        cons[slot] = replace(cons[slot], value=float(value))
+        return self._commit(self._with_constraints(i, cons), "value")
+
+    def set_quantity(self, i, slot, quantity):
+        """Swap what the slot measures, keeping the geometry where it is."""
+        cons = list(self.segments[i].constraints)
+        ref = cons[slot].reference
+        value = measure(quantity, ref, i, self.segments, self.start, self.solved)
+        cons[slot] = Constraint(quantity, value, ref)
+        return self._commit(self._with_constraints(i, cons), "quantity")
+
+    def set_reference(self, i, slot, reference):
+        """Swap the node a slot is measured against, keeping the geometry."""
+        cons = list(self.segments[i].constraints)
+        q = cons[slot].quantity
+        value = measure(q, reference, i, self.segments, self.start, self.solved)
+        cons[slot] = Constraint(q, value, reference)
+        return self._commit(self._with_constraints(i, cons), "reference")
+
+    def set_type(self, i, kind):
+        """Change the segment type. Promoting keeps the shape: the constraints
+        that still apply are kept and the new slots are measured off the current
+        geometry. Demoting drops slots, so it does change the shape."""
+        if kind not in KINDS:
+            raise ValueError(f"unknown kind {kind!r}")
+        seg = self.segments[i]
+        keep = [c for c in seg.constraints if c.quantity in ALLOWED[kind]][:DOF[kind]]
+        used = {c.quantity for c in keep}
+        for q in PAD_ORDER[kind]:
+            if len(keep) >= DOF[kind]:
+                break
+            if q in ALLOWED[kind] and q not in used:
+                keep.append(Constraint(
+                    q, measure(q, None, i, self.segments, self.start, self.solved)))
+                used.add(q)
+        return self._commit(
+            self._with_segment(i, replace(seg, kind=kind, constraints=keep)), "type")
 
     # ---- undo -------------------------------------------------------------
 
@@ -125,18 +188,18 @@ class ProfileModel:
     def undo(self):
         if not self._undo:
             return False
-        self._redo.append(self._snapshot())
-        self.segments = self._undo.pop()
-        self.solve()
+        self._redo.append((list(self.segments), self.solved))
+        self.segments, self.solved = self._undo.pop()
+        self.error = None           # only solved states ever reach the stacks
         self._notify()
         return True
 
     def redo(self):
         if not self._redo:
             return False
-        self._undo.append(self._snapshot())
-        self.segments = self._redo.pop()
-        self.solve()
+        self._undo.append((list(self.segments), self.solved))
+        self.segments, self.solved = self._redo.pop()
+        self.error = None
         self._notify()
         return True
 

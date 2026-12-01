@@ -32,6 +32,7 @@ from PySide6.QtWidgets import (QApplication, QGraphicsEllipseItem,
                                QPushButton, QSplitter, QTableWidget,
                                QTableWidgetItem, QVBoxLayout, QWidget)
 
+from inspector import SegmentInspector
 from model import KINDS, ProfileModel, describe
 from profile import evaluate
 
@@ -267,7 +268,10 @@ class EditorWindow(QMainWindow):
         tail.addWidget(self.undo_button)
         tail.addWidget(self.redo_button)
 
+        self.inspector = SegmentInspector(self.model, self.hint_message, box)
+
         lay.addWidget(self.table, 1)
+        lay.addWidget(self.inspector)
         lay.addWidget(self.where)
         lay.addLayout(buttons)
         lay.addLayout(tail)
@@ -312,8 +316,12 @@ class EditorWindow(QMainWindow):
         rows = self.table.selectionModel().selectedRows()
         return rows[0].row() if rows else None
 
+    def hint_message(self, text):
+        self.hint.setText(text)
+
     def _selection_changed(self):
         self.update_selection()
+        self.inspector.set_index(self.selected)
         self._update_where()
 
     def _update_where(self):
@@ -343,6 +351,7 @@ class EditorWindow(QMainWindow):
         self.refresh_table()
         self.rebuild_scene()
         self.update_selection()
+        self.inspector.set_index(self.selected)
         self._update_where()
         self.undo_button.setEnabled(self.model.can_undo)
         self.redo_button.setEnabled(self.model.can_redo)
