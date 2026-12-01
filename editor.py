@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (QApplication, QGraphicsEllipseItem,
                                QPushButton, QSplitter, QTableWidget,
                                QTableWidgetItem, QVBoxLayout, QWidget)
 
+from dimensions import radius_items
 from inspector import SegmentInspector
 from model import KINDS, ProfileModel, describe
 from profile import evaluate
@@ -223,6 +224,7 @@ class EditorWindow(QMainWindow):
                                 on_pick=self._picked)
         self.seg_items = []
         self.node_items = []
+        self.dim_items = []
 
         split = QSplitter(Qt.Horizontal, self)
         split.addWidget(self._panel())
@@ -416,6 +418,7 @@ class EditorWindow(QMainWindow):
         self.scene.clear()
         self.seg_items = []
         self.node_items = []
+        self.dim_items = []
 
         for i, s in enumerate(self.model.solved):
             ss = np.linspace(0, s.L, 160)
@@ -440,6 +443,10 @@ class EditorWindow(QMainWindow):
             self.scene.addItem(dot)
             self.node_items.append(dot)
 
+        for index, item in radius_items(self.model):
+            self.scene.addItem(item)
+            self.dim_items.append((index, item))
+
     def update_selection(self):
         """Restyle existing items -- cheap, and safe during a click."""
         sel = self.selected
@@ -453,6 +460,9 @@ class EditorWindow(QMainWindow):
         for k, dot in enumerate(self.node_items):
             on_sel = sel is not None and k in (sel, sel + 1)
             dot.setBrush(QBrush(SELECTED if on_sel else NODE))
+        for index, item in self.dim_items:
+            item.selected = index == sel
+            item.update()
 
     def _cursor(self, x, y, px):
         self.coords.setText(f"x {x:8.2f}   y {y:8.2f}      {1 / px:.2f} px/unit")
