@@ -30,6 +30,8 @@ from PySide6.QtWidgets import QGraphicsItem
 from constraints import RADIUS_QUANTITIES, to_radius
 from profile import evaluate
 
+INSET_PX = 26.0           # how far INTO its own segment an end dimension sits
+INSET_MAX = 0.30          # ... but never more than this fraction of a short one
 ARROW_PX = 46.0           # length of the dimension arrow
 HEAD_PX = 8.0             # arrowhead
 GAP_PX = 9.0              # from the arrow tail to the label
@@ -95,8 +97,21 @@ class RadiusItem(QGraphicsItem):
         painter.drawText(box, Qt.AlignCenter, text)
 
 
-def radius_items(model):
-    """One (segment index, RadiusItem) per radius constraint in the profile."""
+def radius_items(model, px=1.0):
+    """One (segment index, RadiusItem) per radius constraint in the profile.
+
+    An end dimension is drawn a little way INTO its own segment rather than on
+    the node itself. Two reasons: the radius_end of one segment and the
+    radius_start of the next share a node and would otherwise be drawn on top of
+    each other, and the offset shows at a glance which segment a dimension
+    belongs to -- a spiral's pair leans inwards from both of its ends.
+
+    The inset only moves where the glyph sits. Its value and the side it points
+    to are taken at the constraint's own node, so the label still says what the
+    constraint is about. `px` is model units per pixel, so the separation stays
+    constant on screen at any zoom; on a short segment it is capped so the
+    dimension cannot wander past the middle.
+    """
     out = []
     for i, seg in enumerate(model.segments):
         if i >= len(model.solved):
@@ -106,20 +121,27 @@ def radius_items(model):
             if con.quantity not in RADIUS_QUANTITIES:
                 continue
             if con.quantity == "radius_start":
-                at = 0.0
+                node, inwards = 0.0, 1.0
             elif con.quantity == "radius_end":
-                at = solved.L
+                node, inwards = solved.L, -1.0
             else:
-                at = 0.5 * solved.L            # an arc bends the same everywhere
-            x, y, theta, kappa = evaluate(solved.start.x, solved.start.y,
-                                          solved.start.theta, solved.k0,
-                                          solved.k1, solved.L, at)
-            k = float(kappa[0])
-            radius = to_radius(k)
-            if radius == 0.0:
-                continue                       # straight here: no centre to point at
-            item = RadiusItem(
-                float(theta[0]) + (math.pi / 2 if k > 0 else -math.pi / 2), radius)
+                node, inwards = 0.5 * solved.L, 0.0   # an arc bends the same throughout
+
+            # what the dimension MEANS, taken at the constraint's own node
+            kappa = evaluate(solved.start.x, solved.start.y, solved.start.theta,
+                             solved.k0, solved.k1, solved.L, node)[3]
+            radius = to_radius(float(kappa[0]))
+
+            # where it SITS, and the tangent to stand perpendicular to
+            inset = min(INSET_PX * px, INSET_MAX * solved.L)
+            x, y, theta, _ = evaluate(solved.start.x, solved.start.y,
+                                      solved.start.theta, solved.k0, solved.k1,
+                                      solved.L, node + inwards * inset)
+            # Straight means there is no centre to point at, so there is no side
+            # to prefer: take the left of travel and stay with it. The arrow is
+            # still drawn, because it is the handle for editing the value.
+            side = -math.pi / 2 if radius < 0.0 else math.pi / 2
+            item = RadiusItem(float(theta[0]) + side, radius)
             item.setPos(float(x[0]), float(y[0]))
             out.append((i, item))
     return out

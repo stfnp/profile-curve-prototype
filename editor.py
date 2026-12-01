@@ -95,11 +95,12 @@ class SegmentTable(QTableWidget):
 class ProfileView(QGraphicsView):
     """A QGraphicsView in model coordinates: x right, y up, uniform scale."""
 
-    def __init__(self, scene, on_cursor=None, on_pick=None):
+    def __init__(self, scene, on_cursor=None, on_pick=None, on_scale=None):
         super().__init__(scene)
         self._pan = None
         self._on_cursor = on_cursor
         self._on_pick = on_pick
+        self._on_scale = on_scale
         self.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
         self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
         self.setResizeAnchor(QGraphicsView.AnchorViewCenter)
@@ -149,6 +150,7 @@ class ProfileView(QGraphicsView):
     def wheelEvent(self, event):
         f = 1.0015 ** event.angleDelta().y()
         self.scale(f, f)
+        self._scaled()
         self._report(event.position())
 
     def mousePressEvent(self, event):
@@ -200,9 +202,16 @@ class ProfileView(QGraphicsView):
             self.resetTransform()
             self.scale(START_SCALE, -START_SCALE)
             self.centerOn(0.0, 0.0)
+            self._scaled()
             return
         m = 0.12 * max(rect.width(), rect.height(), 1e-9)
         self.fitInView(rect.adjusted(-m, -m, m, m), Qt.KeepAspectRatio)
+        self._scaled()
+
+    def _scaled(self):
+        """Pixel-sized layout (the dimension insets) has to follow the zoom."""
+        if self._on_scale is not None:
+            self._on_scale()
 
     def _report(self, view_pos):
         if self._on_cursor:
@@ -221,7 +230,8 @@ class EditorWindow(QMainWindow):
         self.scene = QGraphicsScene(self)
         self.scene.setSceneRect(QRectF(-5000, -5000, 10000, 10000))
         self.view = ProfileView(self.scene, on_cursor=self._cursor,
-                                on_pick=self._picked)
+                                on_pick=self._picked,
+                                on_scale=self.rebuild_dimensions)
         self.seg_items = []
         self.node_items = []
         self.dim_items = []
@@ -443,9 +453,19 @@ class EditorWindow(QMainWindow):
             self.scene.addItem(dot)
             self.node_items.append(dot)
 
-        for index, item in radius_items(self.model):
+        self.rebuild_dimensions()
+
+    def rebuild_dimensions(self):
+        """Dimensions only -- they are laid out in pixels, so a zoom moves them."""
+        for _, item in self.dim_items:
+            self.scene.removeItem(item)
+        self.dim_items = []
+        for index, item in radius_items(self.model, self.view.px):
             self.scene.addItem(item)
             self.dim_items.append((index, item))
+        sel = self.selected
+        for index, item in self.dim_items:
+            item.selected = index == sel
 
     def update_selection(self):
         """Restyle existing items -- cheap, and safe during a click."""
