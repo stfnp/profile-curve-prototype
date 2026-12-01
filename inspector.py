@@ -19,7 +19,8 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QComboBox, QFrame, QGridLayout, QLabel, QLineEdit,
                                QSizePolicy, QWidget)
 
-from constraints import ALLOWED, PREV, QUANTITIES, START
+from constraints import (ALLOWED, CONTINUABLE, PREV, QUANTITIES,
+                         RADIUS_QUANTITIES, START, measure)
 from model import KINDS
 
 UNITS = {"angle": "deg", "length": "", "x": "", "y": "",
@@ -127,19 +128,48 @@ class SegmentInspector(QWidget):
                     lambda: self.model.set_quantity(i, s, w.currentData())))
             self.grid.addWidget(quantity, row, 1)
 
+            radius = con.quantity in RADIUS_QUANTITIES
+            continuous = (radius and con.quantity in CONTINUABLE
+                          and reference_of(con) is PREV)
             reference = QComboBox()
-            current = reference_of(con)
-            for text, ref in reference_options(self.model.segments, i):
-                reference.addItem(text, ref)
-                if same_reference(ref, current):
-                    reference.setCurrentIndex(reference.count() - 1)
-            reference.currentIndexChanged.connect(
-                lambda _, i=i, s=slot, w=reference: self._apply(
-                    lambda: self.model.set_reference(i, s, w.currentData())))
+            if radius and con.quantity not in CONTINUABLE:
+                # radius_end is always a number: continuity at the far node is
+                # the next segment's to ask for
+                reference.addItem("value", False)
+                reference.setEnabled(False)
+                reference.setToolTip("only the start of a segment can be "
+                                     "continuous with what came before")
+            elif radius:
+                # a radius is either a number or continuous with what came
+                # before; referring it to some other node is never wanted
+                reference.addItem("value", False)
+                reference.addItem("continuous", True)
+                reference.setCurrentIndex(1 if continuous else 0)
+                reference.currentIndexChanged.connect(
+                    lambda _, i=i, s=slot, w=reference: self._apply(
+                        lambda: self.model.set_radius_mode(i, s, w.currentData())))
+            else:
+                current = reference_of(con)
+                for text, ref in reference_options(self.model.segments, i):
+                    reference.addItem(text, ref)
+                    if same_reference(ref, current):
+                        reference.setCurrentIndex(reference.count() - 1)
+                reference.currentIndexChanged.connect(
+                    lambda _, i=i, s=slot, w=reference: self._apply(
+                        lambda: self.model.set_reference(i, s, w.currentData())))
             self.grid.addWidget(reference, row, 2)
 
             value = QLineEdit()
-            if callable(con.value):
+            if continuous:
+                # nothing to type: the radius is whatever arrives. Show it, so
+                # the field still says what the geometry is, but greyed out.
+                inherited = measure(con.quantity, START, i, self.model.segments,
+                                    self.model.start, self.model.solved)
+                value.setText(f"{inherited:.4g}")
+                value.setAlignment(Qt.AlignRight)
+                value.setEnabled(False)
+                value.setToolTip("continuous with the previous segment")
+            elif callable(con.value):
                 value.setText("f(...)")
                 value.setReadOnly(True)
                 value.setToolTip("Computed by a function. Change the quantity or "

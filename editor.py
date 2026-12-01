@@ -312,7 +312,7 @@ class EditorWindow(QMainWindow):
     def _add(self, kind):
         was_empty = not self.model.segments
         at = self.insert_at
-        err = self.model.insert(at, self.model.default_segment(kind))
+        err = self.model.insert(at, self.model.default_segment(kind, at))
         if err:
             self.hint.setText(err)
             return

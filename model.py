@@ -21,8 +21,9 @@ model allows.
 
 from dataclasses import replace
 
-from constraints import (ALLOWED, DOF, PREV, START, Constraint, Segment, State,
-                         measure, solve_profile)
+from constraints import (ALLOWED, CONTINUABLE, DOF, PREV, RADIUS_QUANTITIES,
+                         START, Constraint, Segment, State, measure,
+                         solve_profile, to_radius)
 
 KINDS = ("line", "arc", "spiral")
 
@@ -99,10 +100,17 @@ class ProfileModel:
 
     # ---- building a segment ----------------------------------------------
 
-    def default_segment(self, kind):
+    def incoming_radius(self, index):
+        """The radius arriving at node `index`."""
+        if index <= 0:
+            return to_radius(self.start.kappa)
+        return to_radius(self.solved[index - 1].k1)
+
+    def default_segment(self, kind, index=None):
         """A valid segment that bends as little as the type allows."""
         if kind not in KINDS:
             raise ValueError(f"unknown kind {kind!r}")
+        at = len(self.segments) if index is None else index
         # match what is already there, so a new segment is never jarringly
         # smaller or larger than its neighbours
         L = (self.total_length / len(self.solved)) if self.solved else DEFAULT_LENGTH
@@ -113,8 +121,10 @@ class ProfileModel:
             # same radius as arriving: G2, and the curvature does not change
             cons = [Constraint("radius", 0.0, PREV), Constraint("length", L)]
         else:
+            # start continuous, end at the same radius stated outright --
+            # radius_end is never continuous, so it carries the number
             cons = [Constraint("radius_start", 0.0, PREV),
-                    Constraint("radius_end", 0.0, PREV),
+                    Constraint("radius_end", self.incoming_radius(at)),
                     Constraint("length", L)]
         return Segment(kind, cons, name=self._unique_name(kind))
 
@@ -179,10 +189,45 @@ class ProfileModel:
     def set_quantity(self, i, slot, quantity):
         """Swap what the slot measures, keeping the geometry where it is."""
         cons = list(self.segments[i].constraints)
-        ref = cons[slot].reference
-        value = measure(quantity, ref, i, self.segments, self.start, self.solved)
-        cons[slot] = Constraint(quantity, value, ref)
+        old = cons[slot]
+        if quantity in CONTINUABLE and self._is_continuous(old):
+            cons[slot] = Constraint(quantity, 0.0, PREV)     # stay continuous
+        else:
+            # any radius that is not continuous is absolute; other quantities
+            # keep whatever node they were measured against
+            ref = START if quantity in RADIUS_QUANTITIES else old.reference
+            cons[slot] = Constraint(
+                quantity, measure(quantity, ref, i, self.segments, self.start,
+                                  self.solved), ref)
         return self._commit(self._with_constraints(i, cons), "quantity")
+
+    @staticmethod
+    def _is_continuous(constraint):
+        """A radius slot tied to the previous segment rather than to a number."""
+        return (constraint.quantity in RADIUS_QUANTITIES
+                and constraint.reference is PREV
+                and not callable(constraint.value)
+                and float(constraint.value) == 0.0)
+
+    def set_radius_mode(self, i, slot, continuous):
+        """Switch a radius slot between an absolute value and continuity.
+
+        Turning continuity OFF freezes the radius it currently has, so the shape
+        does not move. Turning it ON does change the shape -- the segment adopts
+        whatever radius arrives -- which is the point of asking for it.
+        """
+        cons = list(self.segments[i].constraints)
+        quantity = cons[slot].quantity
+        if continuous and quantity not in CONTINUABLE:
+            return (f"{quantity} cannot be continuous -- continuity at that node "
+                    "belongs to the next segment")
+        if continuous:
+            cons[slot] = Constraint(quantity, 0.0, PREV)
+        else:
+            cons[slot] = Constraint(
+                quantity, measure(quantity, START, i, self.segments, self.start,
+                                  self.solved), START)
+        return self._commit(self._with_constraints(i, cons), "radius mode")
 
     def set_reference(self, i, slot, reference):
         """Swap the node a slot is measured against, keeping the geometry."""
@@ -201,12 +246,17 @@ class ProfileModel:
         seg = self.segments[i]
         keep = [c for c in seg.constraints if c.quantity in ALLOWED[kind]][:DOF[kind]]
         used = {c.quantity for c in keep}
+        was_continuous = any(self._is_continuous(c) for c in seg.constraints)
         for q in PAD_ORDER[kind]:
             if len(keep) >= DOF[kind]:
                 break
             if q in ALLOWED[kind] and q not in used:
-                keep.append(Constraint(
-                    q, measure(q, None, i, self.segments, self.start, self.solved)))
+                if q in CONTINUABLE and was_continuous:
+                    keep.append(Constraint(q, 0.0, PREV))   # keep the intent
+                else:
+                    keep.append(Constraint(
+                        q, measure(q, None, i, self.segments, self.start,
+                                   self.solved)))
                 used.add(q)
         return self._commit(
             self._with_segment(i, replace(seg, kind=kind, constraints=keep)), "type")

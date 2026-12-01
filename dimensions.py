@@ -27,10 +27,8 @@ from PySide6.QtGui import (QBrush, QColor, QFont, QFontMetricsF, QPen,
                            QPolygonF)
 from PySide6.QtWidgets import QGraphicsItem
 
-from constraints import to_radius
+from constraints import RADIUS_QUANTITIES, to_radius
 from profile import evaluate
-
-RADIUS_QUANTITIES = ("radius", "radius_start", "radius_end")
 
 ARROW_PX = 46.0           # length of the dimension arrow
 HEAD_PX = 8.0             # arrowhead

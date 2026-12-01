@@ -101,6 +101,17 @@ QUANTITIES = {
     "radius_end":    ("kappa",       START),   # spiral: at its end node
 }
 
+# The radius family. In the UI these take only two forms -- an absolute value,
+# or continuity with the previous segment (value 0 against PREV) -- although the
+# model itself would accept any reference.
+RADIUS_QUANTITIES = ("radius", "radius_start", "radius_end")
+
+# Only these can be continuous. PREV is the segment's OWN start node, so a
+# continuous slot there means "no jump where I begin" -- real G2 with whatever
+# came before. radius_end sits at the far node, where continuity is the next
+# segment's business, not this one's.
+CONTINUABLE = ("radius", "radius_start")
+
 DOF = {"line": 1, "arc": 2, "spiral": 3}
 
 ALLOWED = {
