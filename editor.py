@@ -36,8 +36,8 @@ from PySide6.QtWidgets import (QApplication, QGraphicsEllipseItem,
                                QTableWidgetItem, QVBoxLayout, QWidget)
 
 from constraints import PREV, START, Constraint, Segment
-from dimensions import (AnnotationItem, LengthItem, annotation_items,
-                        span_geometry)
+from dimensions import (AnnotationItem, ContinuityItem, LengthItem,
+                        annotation_items, span_geometry)
 from inspector import SegmentInspector
 from model import KINDS, ProfileModel, describe
 from profile import evaluate
@@ -118,7 +118,7 @@ class FilterBar(QFrame):
 
     KINDS = (("radius", "Show radius", True),
              ("length", "Show length", True),
-             ("angle", "Show angles", False),
+             ("angle", "Show angles", True),
              ("position", "Show positions", False))
 
     def __init__(self, parent, on_change):
@@ -679,11 +679,15 @@ class EditorWindow(QMainWindow):
             self.hint.setText(f"now measured from {where}")
 
     def edit_dimension(self, item):
-        """Open a value box on a radius label."""
+        """Open a value box on a dimension label."""
         if not item.editable:
-            self.hint.setText("'=' marks a radius continuous with the previous "
-                              "segment -- switch it to a value in the panel to "
-                              "type one")
+            if isinstance(item, ContinuityItem):
+                self.hint.setText("'=' marks a radius continuous with the "
+                                  "previous segment -- switch it to a value in "
+                                  "the panel to type one")
+            else:
+                self.hint.setText("this one is worked out by a function, so "
+                                  "there is no number here to edit")
             return
         self._close_editor()
         index, slot = item.segment, item.slot
@@ -880,14 +884,15 @@ DEMO = [
     Segment("spiral", [Constraint("radius_start", 0.0, PREV),
                        Constraint("radius_end", 45.0),
                        Constraint("length", 26.0)], name="working"),
+    # an angle against a named node a segment back
     Segment("arc", [Constraint("radius", 0.0, PREV),
-                    Constraint("length", 20.0)], name="hold"),
-    # measured from a named node, and bending back the other way
+                    Constraint("angle", 20.0, "working")], name="hold"),
+    # an absolute heading: an angle against the start
     Segment("spiral", [Constraint("radius_start", 0.0, PREV),
                        Constraint("radius_end", -60.0),
-                       Constraint("length", 44.0, "working")], name="reflex"),
+                       Constraint("angle", 42.0)], name="reflex"),
     # an overall length: this one ends 90 along the whole profile
-    Segment("line", [Constraint("length", 90.0, START)], name="tip"),
+    Segment("line", [Constraint("length", 100.0, START)], name="tip"),
 ]
 
 
