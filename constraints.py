@@ -112,6 +112,14 @@ RADIUS_QUANTITIES = ("radius", "radius_start", "radius_end")
 # segment's business, not this one's.
 CONTINUABLE = ("radius", "radius_start")
 
+
+def is_continuous(constraint):
+    """A radius slot tied to the previous segment rather than to a number."""
+    return (constraint.quantity in CONTINUABLE
+            and constraint.reference is PREV
+            and not callable(constraint.value)
+            and float(constraint.value) == 0.0)
+
 DOF = {"line": 1, "arc": 2, "spiral": 3}
 
 ALLOWED = {

@@ -23,11 +23,12 @@ a minus on the sine.
 import math
 
 from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import (QBrush, QColor, QFont, QFontMetricsF, QPen,
+from PySide6.QtGui import (QBrush, QColor, QFont, QFontMetricsF,
+                           QPainterPath, QPainterPathStroker, QPen,
                            QPolygonF)
 from PySide6.QtWidgets import QGraphicsItem
 
-from constraints import RADIUS_QUANTITIES, to_radius
+from constraints import RADIUS_QUANTITIES, is_continuous, to_radius
 from profile import evaluate
 
 INSET_PX = 26.0           # how far INTO its own segment an end dimension sits
@@ -36,6 +37,7 @@ ARROW_PX = 46.0           # length of the dimension arrow
 HEAD_PX = 8.0             # arrowhead
 GAP_PX = 9.0              # from the arrow tail to the label
 NORMAL = QColor("#5b6472")
+DERIVED = QColor("#949cab")      # continuous: not a number you can type
 HIGHLIGHT = QColor("#11418c")
 FONT_PT = 8
 
@@ -43,12 +45,19 @@ FONT_PT = 8
 class RadiusItem(QGraphicsItem):
     """An arrow from outside the curve to a point on it, labelled 'R<value>'."""
 
-    def __init__(self, angle, radius):
+    def __init__(self, angle, radius, segment, slot, value, editable):
         super().__init__()
         self.angle = angle        # model-space direction from the curve inwards
-        self.radius = radius
+        self.radius = radius      # what the geometry has here, for the label
+        self.segment = segment    # which segment and slot this edits
+        self.slot = slot
+        self.value = value        # what the constraint stores, for the edit box
+        self.editable = editable
         self.selected = False
         self.setFlag(QGraphicsItem.ItemIgnoresTransformations, True)
+        self.setAcceptHoverEvents(True)
+        if editable:
+            self.setCursor(Qt.IBeamCursor)
         self.setZValue(6)
 
     @property
@@ -57,17 +66,59 @@ class RadiusItem(QGraphicsItem):
         # unsigned, as on a drawing
         return f"R{abs(self.radius):.4g}"
 
-    def boundingRect(self):
-        return QRectF(-130, -130, 260, 260)
+    # ---- geometry, shared by painting and hit testing ---------------------
 
-    def paint(self, painter, option, widget=None):
-        color = HIGHLIGHT if self.selected else NORMAL
+    def _font(self):
+        font = QFont()
+        font.setPointSize(FONT_PT)
+        # a continuous radius is taken from the previous segment, not typed:
+        # show it as derived so it is not mistaken for an editable value
+        font.setItalic(not self.editable)
+        return font
+
+    def geometry(self):
+        """(unit vector, arrow tail, label box) in item-local PIXELS."""
         ux, uy = math.cos(self.angle), -math.sin(self.angle)   # screen axes
         tail = QPointF(ux * ARROW_PX, uy * ARROW_PX)
+        metrics = QFontMetricsF(self._font())
+        text = self.label
+        w, h = metrics.horizontalAdvance(text), metrics.height()
+        centre = QPointF(tail.x() + ux * GAP_PX, tail.y() + uy * GAP_PX)
+        return (ux, uy), tail, QRectF(centre.x() - w / 2 - 3, centre.y() - h / 2,
+                                      w + 6, h)
+
+    def label_rect(self):
+        return self.geometry()[2]
+
+    def boundingRect(self):
+        _, tail, box = self.geometry()
+        line = QRectF(tail, QPointF(0.0, 0.0)).normalized()
+        return box.united(line).adjusted(-6, -6, 6, 6)
+
+    def shape(self):
+        """Only the label and the arrow are clickable, not the bounding box."""
+        _, tail, box = self.geometry()
+        path = QPainterPath()
+        path.addRoundedRect(box.adjusted(-3, -3, 3, 3), 3, 3)
+        stroker = QPainterPathStroker()
+        stroker.setWidth(12.0)
+        line = QPainterPath(tail)
+        line.lineTo(0.0, 0.0)
+        path.addPath(stroker.createStroke(line))
+        return path
+
+    def paint(self, painter, option, widget=None):
+        if self.selected:
+            color = HIGHLIGHT
+        else:
+            color = NORMAL if self.editable else DERIVED
+        (ux, uy), tail, box = self.geometry()
         head = QPointF(0.0, 0.0)
 
         pen = QPen(color)
         pen.setWidthF(1.3)
+        if not self.editable:
+            pen.setStyle(Qt.DashLine)       # derived, like a reference line
         painter.setPen(pen)
         painter.setBrush(Qt.NoBrush)
         painter.drawLine(tail, head)
@@ -83,18 +134,11 @@ class RadiusItem(QGraphicsItem):
             QPointF(ux * HEAD_PX - px * wing, uy * HEAD_PX - py * wing),
         ]))
 
-        font = QFont()
-        font.setPointSize(FONT_PT)
-        painter.setFont(font)
-        metrics = QFontMetricsF(font)
-        text = self.label
-        w, h = metrics.horizontalAdvance(text), metrics.height()
-        centre = QPointF(tail.x() + ux * GAP_PX, tail.y() + uy * GAP_PX)
-        box = QRectF(centre.x() - w / 2 - 3, centre.y() - h / 2, w + 6, h)
+        painter.setFont(self._font())
         painter.setBrush(QBrush(QColor(255, 255, 255, 215)))
         painter.drawRoundedRect(box, 3, 3)
         painter.setPen(QPen(color))
-        painter.drawText(box, Qt.AlignCenter, text)
+        painter.drawText(box, Qt.AlignCenter, self.label)
 
 
 def radius_items(model, px=1.0):
@@ -141,7 +185,10 @@ def radius_items(model, px=1.0):
             # to prefer: take the left of travel and stay with it. The arrow is
             # still drawn, because it is the handle for editing the value.
             side = -math.pi / 2 if radius < 0.0 else math.pi / 2
-            item = RadiusItem(float(theta[0]) + side, radius)
+            stored = None if callable(con.value) else float(con.value)
+            item = RadiusItem(float(theta[0]) + side, radius, i,
+                              seg.constraints.index(con), stored,
+                              editable=not is_continuous(con) and stored is not None)
             item.setPos(float(x[0]), float(y[0]))
             out.append((i, item))
     return out

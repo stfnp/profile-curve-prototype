@@ -29,11 +29,12 @@ from PySide6.QtGui import (QBrush, QColor, QFont, QImage, QKeySequence,
                            QPen, QShortcut)
 from PySide6.QtWidgets import (QApplication, QGraphicsEllipseItem,
                                QGraphicsPathItem, QGraphicsScene, QGraphicsView,
-                               QHBoxLayout, QHeaderView, QLabel, QMainWindow,
-                               QPushButton, QSplitter, QTableWidget,
-                               QTableWidgetItem, QVBoxLayout, QWidget)
+                               QHBoxLayout, QHeaderView, QLabel, QLineEdit,
+                               QMainWindow, QPushButton, QSplitter,
+                               QTableWidget, QTableWidgetItem, QVBoxLayout,
+                               QWidget)
 
-from dimensions import radius_items
+from dimensions import RadiusItem, radius_items
 from inspector import SegmentInspector
 from model import KINDS, ProfileModel, describe
 from profile import evaluate
@@ -78,6 +79,25 @@ class SegmentItem(QGraphicsPathItem):
         return stroker.createStroke(self.path())
 
 
+class InlineEdit(QLineEdit):
+    """A value box placed over the canvas, on top of a dimension label."""
+
+    def __init__(self, parent, on_commit, on_cancel):
+        super().__init__(parent)
+        self._on_commit, self._on_cancel = on_commit, on_cancel
+        self.returnPressed.connect(on_commit)
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key_Escape:
+            self._on_cancel()
+            return
+        super().keyPressEvent(event)
+
+    def focusOutEvent(self, event):
+        super().focusOutEvent(event)
+        self._on_cancel()          # clicking away abandons the edit
+
+
 class SegmentTable(QTableWidget):
     """A click past the last row clears the selection, like a click on empty
     canvas does. Qt leaves the selection alone there, but it is how you get
@@ -95,12 +115,14 @@ class SegmentTable(QTableWidget):
 class ProfileView(QGraphicsView):
     """A QGraphicsView in model coordinates: x right, y up, uniform scale."""
 
-    def __init__(self, scene, on_cursor=None, on_pick=None, on_scale=None):
+    def __init__(self, scene, on_cursor=None, on_pick=None, on_scale=None,
+                 on_edit=None):
         super().__init__(scene)
         self._pan = None
         self._on_cursor = on_cursor
         self._on_pick = on_pick
         self._on_scale = on_scale
+        self._on_edit = on_edit
         self.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
         self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
         self.setResizeAnchor(QGraphicsView.AnchorViewCenter)
@@ -168,6 +190,9 @@ class ProfileView(QGraphicsView):
                 if isinstance(item, SegmentItem):
                     index = item.index
                     break
+                if isinstance(item, RadiusItem):
+                    index = item.segment
+                    break
             self._on_pick(index)          # None clears the selection
             event.accept()
             return
@@ -181,6 +206,15 @@ class ProfileView(QGraphicsView):
             return
         self._report(event.position())
         super().mouseMoveEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.LeftButton and self._on_edit is not None:
+            for item in self.items(event.position().toPoint()):
+                if isinstance(item, RadiusItem):
+                    self._on_edit(item)
+                    event.accept()
+                    return
+        super().mouseDoubleClickEvent(event)
 
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.MiddleButton and self._pan is not None:
@@ -231,10 +265,12 @@ class EditorWindow(QMainWindow):
         self.scene.setSceneRect(QRectF(-5000, -5000, 10000, 10000))
         self.view = ProfileView(self.scene, on_cursor=self._cursor,
                                 on_pick=self._picked,
-                                on_scale=self.rebuild_dimensions)
+                                on_scale=self.rebuild_dimensions,
+                                on_edit=self.edit_dimension)
         self.seg_items = []
         self.node_items = []
         self.dim_items = []
+        self._editor = None
 
         split = QSplitter(Qt.Horizontal, self)
         split.addWidget(self._panel())
@@ -351,6 +387,49 @@ class EditorWindow(QMainWindow):
 
     def _redo(self):
         self.hint.setText("redone" if self.model.redo() else "nothing to redo")
+
+    def edit_dimension(self, item):
+        """Open a value box on a radius label."""
+        if not item.editable:
+            self.hint.setText("this radius is continuous -- give it a value in "
+                              "the panel first")
+            return
+        self._close_editor()
+        index, slot = item.segment, item.slot
+        box = item.label_rect()
+        origin = self.view.mapFromScene(item.pos())
+        rect = QRectF(origin.x() + box.x(), origin.y() + box.y(),
+                      box.width(), box.height()).adjusted(-16, -4, 16, 4)
+        edit = InlineEdit(self.view.viewport(),
+                          lambda: self._commit_dimension(index, slot),
+                          self._close_editor)
+        edit.setText(f"{item.value:g}")
+        edit.setAlignment(Qt.AlignCenter)
+        edit.setGeometry(rect.toRect())
+        edit.selectAll()
+        edit.show()
+        edit.setFocus()
+        self._editor = edit
+        self.hint.setText("enter a radius, Esc to cancel")
+
+    def _close_editor(self):
+        editor, self._editor = self._editor, None
+        if editor is not None:
+            editor.setParent(None)
+            editor.deleteLater()
+
+    def _commit_dimension(self, index, slot):
+        if self._editor is None:
+            return
+        text = self._editor.text()
+        self._close_editor()
+        try:
+            value = float(text.replace(",", "."))
+        except ValueError:
+            self.hint.setText(f"{text!r} is not a number")
+            return
+        message = self.model.set_value(index, slot, value)
+        self.hint.setText(message or f"radius set to {value:g}")
 
     def _picked(self, index):
         """A click on the canvas: select that segment's row, or clear."""

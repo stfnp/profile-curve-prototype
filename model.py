@@ -22,8 +22,8 @@ model allows.
 from dataclasses import replace
 
 from constraints import (ALLOWED, CONTINUABLE, DOF, PREV, RADIUS_QUANTITIES,
-                         START, Constraint, Segment, State, measure,
-                         solve_profile, to_radius)
+                         START, Constraint, Segment, State, is_continuous,
+                         measure, solve_profile, to_radius)
 
 KINDS = ("line", "arc", "spiral")
 
@@ -190,7 +190,7 @@ class ProfileModel:
         """Swap what the slot measures, keeping the geometry where it is."""
         cons = list(self.segments[i].constraints)
         old = cons[slot]
-        if quantity in CONTINUABLE and self._is_continuous(old):
+        if quantity in CONTINUABLE and is_continuous(old):
             cons[slot] = Constraint(quantity, 0.0, PREV)     # stay continuous
         else:
             # any radius that is not continuous is absolute; other quantities
@@ -200,14 +200,6 @@ class ProfileModel:
                 quantity, measure(quantity, ref, i, self.segments, self.start,
                                   self.solved), ref)
         return self._commit(self._with_constraints(i, cons), "quantity")
-
-    @staticmethod
-    def _is_continuous(constraint):
-        """A radius slot tied to the previous segment rather than to a number."""
-        return (constraint.quantity in RADIUS_QUANTITIES
-                and constraint.reference is PREV
-                and not callable(constraint.value)
-                and float(constraint.value) == 0.0)
 
     def set_radius_mode(self, i, slot, continuous):
         """Switch a radius slot between an absolute value and continuity.
@@ -246,7 +238,7 @@ class ProfileModel:
         seg = self.segments[i]
         keep = [c for c in seg.constraints if c.quantity in ALLOWED[kind]][:DOF[kind]]
         used = {c.quantity for c in keep}
-        was_continuous = any(self._is_continuous(c) for c in seg.constraints)
+        was_continuous = any(is_continuous(c) for c in seg.constraints)
         for q in PAD_ORDER[kind]:
             if len(keep) >= DOF[kind]:
                 break
