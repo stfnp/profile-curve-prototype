@@ -57,9 +57,11 @@ def _span(quantity, v0, L0, scale):
         return max(1e-3 * scale, 0.05 * L0), v0 + 3.0 * max(L0, 0.5 * scale)
     if quantity == "angle":
         return v0 - 150.0, v0 + 150.0
-    if quantity in ("curvature", "curvature_start"):
-        k = max(3.0 * abs(v0), 2.5 / scale)
-        return v0 - k, v0 + k
+    if quantity in ("radius", "radius_start", "radius_end"):
+        # radii are swept linearly, which is crude near 0 where the curvature
+        # changes fastest, but adequate for seeing the reachable range
+        r = max(3.0 * abs(v0), 2.0 * scale)
+        return v0 - r, v0 + r
     return v0 - 1.2 * scale, v0 + 1.2 * scale          # x, y
 
 
@@ -159,8 +161,8 @@ def rail(start, segments, i, slot, n=N_SAMPLES, scale=None):
 # Deliberately away from the segment colours (matplotlib's tab10), and drawn
 # dashed: solid is the profile, dashed is where the profile could go.
 RAIL_COLORS = {"x": "#0b7285", "y": "#087f5b", "angle": "#c92a2a",
-               "length": "#e8590c", "curvature": "#5f3dc4",
-               "curvature_start": "#a61e4d"}
+               "length": "#e8590c", "radius": "#5f3dc4",
+               "radius_start": "#a61e4d", "radius_end": "#5f3dc4"}
 UNIT = {"angle": "°"}
 
 

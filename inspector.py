@@ -23,7 +23,9 @@ from constraints import ALLOWED, PREV, QUANTITIES, START
 from model import KINDS
 
 UNITS = {"angle": "deg", "length": "", "x": "", "y": "",
-         "curvature": "1/len", "curvature_start": "1/len"}
+         "radius": "radius, 0 = straight",
+         "radius_start": "radius, 0 = straight",
+         "radius_end": "radius, 0 = straight"}
 
 
 def reference_options(segments, i):

@@ -7,8 +7,9 @@ view (s, kappa), so each quantity is drawn wherever it becomes a simple shape:
 
     x, y              geometry panel   dimension line: witness lines + arrow,
                                        stacked outside the curve like a drawing
-    curvature         curvature panel  marker at (s, kappa) and a tie back to
-    curvature_start                    the reference node's level; the vertical
+    radius            curvature panel  marker at (s, kappa) and a tie back to
+    radius_start                       the reference node's level; the vertical
+    radius_end
                                        gap is the constrained value, so a zero
                                        value against PREV (G2) draws as a flat
                                        tie with no gap
@@ -33,7 +34,7 @@ from matplotlib.patches import Arc
 from constraints import plan
 from profile import evaluate
 
-DRAWN = {"x", "y", "angle", "curvature", "curvature_start", "length"}
+DRAWN = {"x", "y", "angle", "radius", "radius_start", "radius_end", "length"}
 
 COLOR = "0.35"
 LW = 0.8
@@ -60,7 +61,7 @@ def _kappa_in(solved, q, start):
 
 def _kappa_at(solved, low):
     """Curvature the constrained quantity actually refers to."""
-    if low.quantity == "curvature_start":
+    if low.quantity == "radius_start":
         return solved[low.at_node].k0
     return solved[low.at_node - 1].k1
 
@@ -123,10 +124,10 @@ class _Labels:
 
 def _label(low, value):
     unit = ""
-    if low.quantity in ("curvature", "curvature_start"):
+    if low.quantity in ("radius", "radius_start", "radius_end"):
         if low.ref_label == "PREV" and abs(value) < 1e-12:
             return "G2"
-        sym = "k0" if low.quantity == "curvature_start" else "k"
+        sym = {"radius_start": "R0", "radius_end": "R1", "radius": "R"}[low.quantity]
     elif low.quantity == "angle":
         # measured against the previous node, an angle IS the turn
         sym, unit = ("turn" if low.ref_label == "PREV" else "angle"), "°"
@@ -272,7 +273,7 @@ def annotate(ax, axk, start, segments, solved, show=None):
                 level = k_lo - k_pad * (1 + len_levels.index(s_ref, s_end))
                 _length_span(axk, low, value, s_ref, s_end, level, keep_k)
 
-            else:   # curvature, curvature_start
+            else:   # radius, radius_start, radius_end
                 _curvature_tie(axk, low, value,
                                _s(solved, low.ref_node),
                                _kappa_in(solved, low.ref_node, start),

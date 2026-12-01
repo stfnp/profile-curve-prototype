@@ -32,8 +32,8 @@ KINDS = ("line", "arc", "spiral")
 # arc -- so measuring that one off the current geometry keeps the shape.
 PAD_ORDER = {
     "line":   ("length", "x", "y"),
-    "arc":    ("curvature", "length", "angle", "x", "y"),
-    "spiral": ("curvature_start", "curvature", "length", "angle", "x", "y"),
+    "arc":    ("radius", "length", "angle", "x", "y"),
+    "spiral": ("radius_start", "radius_end", "length", "angle", "x", "y"),
 }
 DEFAULT_LENGTH = 20.0        # for the very first segment, in model units
 
@@ -108,11 +108,11 @@ class ProfileModel:
         if kind == "line":
             cons = [Constraint("length", L)]
         elif kind == "arc":
-            # hold the curvature coming in: G2 and no change of curvature
-            cons = [Constraint("curvature", 0.0, PREV), Constraint("length", L)]
+            # same radius as arriving: G2, and the curvature does not change
+            cons = [Constraint("radius", 0.0, PREV), Constraint("length", L)]
         else:
-            cons = [Constraint("curvature_start", 0.0, PREV),
-                    Constraint("curvature", 0.0, PREV),
+            cons = [Constraint("radius_start", 0.0, PREV),
+                    Constraint("radius_end", 0.0, PREV),
                     Constraint("length", L)]
         return Segment(kind, cons, name=self._unique_name(kind))
 

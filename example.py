@@ -20,9 +20,9 @@ def limb():
     start = State(x=0.0, y=0.0, theta=np.radians(0.0), kappa=0.0)
     segments = [
         Segment("line", [Constraint("length", 8.0)], name="fade"),
-        Segment("spiral", [Constraint("curvature_start", 0.0), Constraint("x", 30.0), Constraint("angle", -8.0)], name="working"),
-        Segment("arc", [Constraint("curvature", 0.0, PREV), Constraint("length", 12.0)], name="arc"),
-        Segment("spiral", [Constraint("curvature_start", 0.0, PREV), Constraint("curvature", 0.0), Constraint("y", -4.0, "working")], name="reflex"),
+        Segment("spiral", [Constraint("radius_start", 0.0), Constraint("x", 30.0), Constraint("angle", -8.0)], name="working"),
+        Segment("arc", [Constraint("radius", 0.0, PREV), Constraint("length", 12.0)], name="arc"),
+        Segment("spiral", [Constraint("radius_start", 0.0, PREV), Constraint("radius_end", 0.0), Constraint("y", -4.0, "working")], name="reflex"),
         Segment("spiral", [Constraint("x", 62.0), Constraint("y", -2.0), Constraint("angle", 55.0)], name="recurve"),
         Segment("line", [Constraint("length", 3.0)], name="tip"),
     ]

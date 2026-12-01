@@ -32,11 +32,15 @@ Quantities (default reference in brackets)
                                told to end at a given overall length.
     angle             [START]  tangent angle. With PREV this is the turn.
     x, y              [START]  coordinates, in world axes.
-    curvature         [START]  curvature at the END node of this segment.
-    curvature_start   [START]  curvature at the START node of this segment, on
-                               this segment's side of it. Against PREV it is
-                               therefore the curvature JUMP at that node, so
-                               C("curvature_start", 0.0, PREV) means "stay G2".
+    radius            [START]  an arc's radius. The curvature is its inverse,
+                               with radius 0 meaning straight rather than
+                               infinitely tight.
+    radius_end        [START]  a spiral's radius at its END node.
+    radius_start      [START]  a spiral's radius at its START node, on this
+                               segment's side of it. Against PREV it is therefore
+                               the jump at that node, so C("radius_start", 0.0,
+                               PREV) means "same radius arriving and leaving" --
+                               that is, stay G2.
 
 Degrees of freedom -- a segment takes exactly as many constraints as it has
     line 1, arc 2, spiral 3.
@@ -73,21 +77,36 @@ Value = Union[float, Callable]
 
 
 # quantity -> (solver key, default reference)
+# A radius of zero means a straight piece, not an infinitely tight one. That is
+# not mathematically right, but it is what a user means by "0", and it makes the
+# whole real line usable: R and 1/R are a bijection with 0 <-> 0.
+R_MAX = 1e6                 # anything straighter than this counts as straight
+
+
+def to_radius(kappa):
+    return 0.0 if abs(kappa) * R_MAX <= 1.0 else 1.0 / kappa
+
+
+def to_curvature(radius):
+    return 0.0 if abs(radius) * R_MAX <= 1.0 else 1.0 / radius
+
+
 QUANTITIES = {
-    "length":          ("length",      PREV),
-    "angle":           ("angle",       START),
-    "x":               ("x",           START),
-    "y":               ("y",           START),
-    "curvature":       ("kappa",       START),
-    "curvature_start": ("kappa_start", START),
+    "length":        ("length",      PREV),
+    "angle":         ("angle",       START),
+    "x":             ("x",           START),
+    "y":             ("y",           START),
+    "radius":        ("kappa",       START),   # arc: one radius throughout
+    "radius_start":  ("kappa_start", START),   # spiral: at its start node
+    "radius_end":    ("kappa",       START),   # spiral: at its end node
 }
 
 DOF = {"line": 1, "arc": 2, "spiral": 3}
 
 ALLOWED = {
     "line":   {"length", "x", "y"},
-    "arc":    {"length", "angle", "curvature", "x", "y"},
-    "spiral": {"length", "angle", "curvature", "curvature_start", "x", "y"},
+    "arc":    {"length", "angle", "radius", "x", "y"},
+    "spiral": {"length", "angle", "radius_start", "radius_end", "x", "y"},
 }
 
 
@@ -178,7 +197,7 @@ def _lower(con, i, names, start):
     label = ref.label if isinstance(ref, _Ref) else ref
     # curvature_start belongs to this segment's start node, everything else to
     # its end node
-    at = i if con.quantity == "curvature_start" else i + 1
+    at = i if con.quantity == "radius_start" else i + 1
 
     if callable(con.value):
         val = con.value
@@ -196,7 +215,11 @@ def _lower(con, i, names, start):
     elif con.quantity == "y":
         fn = lambda h: val(h) + _node_state(h, q, start).y
     else:
-        fn = lambda h: val(h) + _node_state(h, q, start).kappa
+        # radius / radius_start: the value is a difference of RADII, so that
+        # radius_start = 0 against PREV still says "same radius arriving and
+        # leaving", which is exactly G2
+        fn = lambda h: to_curvature(
+            to_radius(_node_state(h, q, start).kappa) + val(h))
     return Lowered(con.quantity, key, con.value, q, label, at, fn)
 
 
@@ -256,7 +279,7 @@ def measure(quantity, reference, i, segments, start, solved):
     names = {s.name: j for j, s in enumerate(segments) if s.name}
     ref = reference if reference is not None else QUANTITIES[quantity][1]
     q = _node_index(ref, i, names, quantity)
-    at = i if quantity == "curvature_start" else i + 1
+    at = i if quantity == "radius_start" else i + 1
 
     if quantity == "length":
         return _node_s(solved, at) - _node_s(solved, q)
@@ -267,9 +290,8 @@ def measure(quantity, reference, i, segments, start, solved):
         return here.x - there.x
     if quantity == "y":
         return here.y - there.y
-    if quantity == "curvature":
-        return solved[at - 1].k1 - there.kappa
-    return solved[at].k0 - there.kappa          # curvature_start
+    kappa = solved[at].k0 if quantity == "radius_start" else solved[at - 1].k1
+    return to_radius(kappa) - to_radius(there.kappa)
 
 
 def solve_profile(start, segments, max_turn_deg=_profile.MAX_TURN_DEG):
