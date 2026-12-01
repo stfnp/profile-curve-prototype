@@ -58,7 +58,10 @@ TARGET_PX = 7.0           # ... and while it is a drop target for a reference
 TARGET = QColor("#2f7fd4")
 SNAP_PX = 26.0            # how close a drop has to be to settle on a node
 OFF_CURVE_PX = 110.0      # further than this from the profile abandons the drag
+MIN_SPAN = 0.05           # a segment may not be dragged away to nothing
 HIT_PX = 12.0             # how wide a segment is to click on, in pixels
+CURVE_PX_PER_SAMPLE = 5.0  # how finely the profile itself is drawn, on screen
+MIN_CURVE_PTS, MAX_CURVE_PTS = 24, 180
 
 
 def _nice(step):
@@ -192,15 +195,18 @@ class ProfileView(QGraphicsView):
             event.accept()
             return
         if event.button() == Qt.LeftButton and self._on_handle is not None:
+            # scan them all: at a shared node two dimensions overlap, and only
+            # one of them has a handle under the cursor
             for item in self.items(event.position().toPoint()):
-                if isinstance(item, LengthItem):
-                    local = self.item_local(item, event.position())
-                    if local is not None and item.handle_rect().contains(local):
-                        if self._on_handle("press", item, event.position()):
-                            self._dragging = True
-                            event.accept()
-                            return
-                    break
+                if not isinstance(item, LengthItem):
+                    continue
+                local = self.item_local(item, event.position())
+                if local is None or not item.grab_at(local):
+                    continue
+                if self._on_handle("press", item, event.position()):
+                    self._dragging = True
+                    event.accept()
+                    return
         if event.button() == Qt.LeftButton and self._on_pick is not None:
             # topmost SegmentItem under the cursor; node dots sit above the
             # curves, so pick by type rather than taking items()[0]
@@ -310,6 +316,8 @@ class EditorWindow(QMainWindow):
         self.dim_items = []
         self._editor = None
         self._ref_drag = None
+        self._len_drag = None
+        self._live_refresh = False
 
         split = QSplitter(Qt.Horizontal, self)
         split.addWidget(self._panel())
@@ -431,12 +439,93 @@ class EditorWindow(QMainWindow):
 
     def handle_drag(self, phase, item, view_pos):
         if phase == "press":
-            return self._ref_drag_start(item)
+            local = self.view.item_local(item, view_pos)
+            which = item.grab_at(local) if local is not None else None
+            if which == "length":
+                return self._len_drag_start(item, view_pos)
+            if which == "reference":
+                return self._ref_drag_start(item)
+            return False
+        if self._len_drag is not None:
+            if phase == "move":
+                self._len_drag_move(view_pos)
+            else:
+                self._len_drag_end()
+            return True
         if phase == "move":
             self._ref_drag_move(view_pos)
         else:
             self._ref_drag_end()
         return True
+
+    # ---- dragging the far end, which changes the length -------------------
+
+    def _project(self, view_pos):
+        """(arc length, pixel distance) of the profile point nearest a cursor.
+
+        Past the end of the profile the arc length is carried on along the end
+        tangent. Without that, lengthening the LAST segment is impossible: the
+        nearest point pins to the tip, so the span never grows and the curve
+        never catches up with the cursor. Shortening always worked because
+        there is curve behind the tip to project onto.
+        """
+        xs, ys, ss = self._profile_samples()
+        squared = (xs - view_pos.x()) ** 2 + (ys - view_pos.y()) ** 2
+        nearest = int(np.argmin(squared))
+        where, distance = float(ss[nearest]), math.sqrt(float(squared[nearest]))
+        if nearest == len(xs) - 1 and len(xs) > 1:
+            tx, ty = xs[-1] - xs[-2], ys[-1] - ys[-2]
+            span = math.hypot(tx, ty)
+            if span > 1e-9:
+                ux, uy = tx / span, ty / span
+                dx, dy = view_pos.x() - xs[-1], view_pos.y() - ys[-1]
+                beyond = dx * ux + dy * uy
+                if beyond > 0.0:
+                    where += beyond * self.view.px      # pixels -> model units
+                    distance = abs(dx * -uy + dy * ux)  # only the sideways part
+        return where, distance
+
+    def _len_drag_start(self, item, view_pos):
+        nodes = self._node_arc_lengths()
+        i, slot = item.segment, item.slot
+        reference = item.span[0]
+        self._len_drag = {
+            "segment": i, "slot": slot, "reference": reference,
+            # the span can shrink to the segment's own start node, no further
+            "floor": nodes[i] - reference + MIN_SPAN,
+            "applied": False,
+        }
+        self.model.begin_live()
+        self._live_refresh = True
+        self.hint.setText("drag along the profile to set the length")
+        return True
+
+    def _len_drag_move(self, view_pos):
+        drag = self._len_drag
+        if drag is None:
+            return
+        # projected on the LIVE profile, so the handle keeps up with the curve
+        where, distance = self._project(view_pos)
+        if distance > OFF_CURVE_PX:
+            self.hint.setText("off the profile -- release to leave it as it was")
+            drag["off"] = True
+            return
+        drag["off"] = False
+        span = max(where - drag["reference"], drag["floor"])
+        if self.model.live_value(drag["segment"], drag["slot"], span):
+            drag["applied"] = True
+            self.hint.setText(f"length {span:.4g}")
+        else:
+            self.hint.setText(f"length {span:.4g} does not solve")
+
+    def _len_drag_end(self):
+        drag, self._len_drag = self._len_drag, None
+        keep = bool(drag and drag.get("applied") and not drag.get("off"))
+        self._live_refresh = False            # the last notify brings it all back
+        self.model.end_live(keep)
+        value = self.model.segments[drag["segment"]].constraints[drag["slot"]].value
+        self.hint.setText(f"length set to {float(value):.4g}" if keep
+                          else "length unchanged")
 
     def _profile_samples(self):
         """The whole profile in viewport pixels, with each point's arc length.
@@ -637,6 +726,12 @@ class EditorWindow(QMainWindow):
         return QRectF(min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys))
 
     def refresh(self):
+        if self._live_refresh:
+            # mid-drag: only the drawing has to keep up. Rebuilding the table
+            # and the inspector on every mouse move costs more than the solve.
+            self.rebuild_scene()
+            self.update_selection()
+            return
         self.refresh_table()
         self.rebuild_scene()
         self.update_selection()
@@ -670,7 +765,9 @@ class EditorWindow(QMainWindow):
         self.dim_items = []
 
         for i, s in enumerate(self.model.solved):
-            ss = np.linspace(0, s.L, 160)
+            # one point every few pixels of its drawn length, within reason
+            n = int(round(s.L / self.view.px / CURVE_PX_PER_SAMPLE))
+            ss = np.linspace(0, s.L, max(MIN_CURVE_PTS, min(n, MAX_CURVE_PTS)))
             x, y, _, _ = evaluate(s.start.x, s.start.y, s.start.theta,
                                   s.k0, s.k1, s.L, ss)
             path = QPainterPath(QPointF(x[0], y[0]))

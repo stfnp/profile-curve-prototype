@@ -49,6 +49,7 @@ class ProfileModel:
         self.note = ""          # a remark about the last successful edit
         self._undo = []
         self._redo = []
+        self._live = None
 
     # ---- notification -----------------------------------------------------
 
@@ -282,6 +283,40 @@ class ProfileModel:
                 used.add(q)
         return self._commit(
             self._with_segment(i, replace(seg, kind=kind, constraints=keep)), "type")
+
+    # ---- a live edit, for dragging ----------------------------------------
+
+    def begin_live(self):
+        """Start a run of edits that will share one undo entry."""
+        self._live = (list(self.segments), self.solved)
+
+    def live_value(self, i, slot, value):
+        """Try a value mid-drag. Adopts it if the whole profile still solves,
+        and records nothing: the history gets one entry when the drag ends."""
+        if self._live is None:
+            return False
+        cons = list(self.segments[i].constraints)
+        cons[slot] = replace(cons[slot], value=float(value))
+        candidate = self._with_constraints(i, cons)
+        solved, error = solve_profile(self.start, candidate)
+        if error is not None:
+            return False
+        self.segments, self.solved, self.error = candidate, solved, None
+        self._notify()
+        return True
+
+    def end_live(self, keep):
+        """Finish the run: one undo entry if kept, otherwise put it all back."""
+        before, self._live = self._live, None
+        if before is None:
+            return
+        if keep and before[0] != self.segments:
+            self._undo.append(before)
+            self._redo.clear()
+        elif not keep:
+            self.segments, self.solved = before
+            self.error = None
+        self._notify()
 
     # ---- undo -------------------------------------------------------------
 

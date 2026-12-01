@@ -45,11 +45,15 @@ ARROW_PX = 46.0           # length of the dimension arrow
 HEAD_PX = 8.0             # arrowhead
 GAP_PX = 9.0              # from the arrow tail to the label
 LENGTH_PX = 32.0          # how far outside the curve a length dimension runs
-SAMPLES_PER_SEGMENT = 28  # points along the offset line, per segment spanned
+PX_PER_SAMPLE = 8.0       # how finely a dimension line is sampled, on screen
+MIN_SAMPLES, MAX_SAMPLES = 6, 48
 LEVEL_STEP_PX = 22.0      # how much further out each stacked span sits
 TICK_GAP_PX = 8.0         # the usual small gap between feature and witness line
 TICK_OVER_PX = 4.0        # and reach this far past the dimension line
-HANDLE_R = 5.0            # the grab handle at a dimension's reference end
+HANDLE_R = 5.0            # the grab handles at a dimension's two ends
+HANDLE_INSET = 11.0       # ... set this far into the span, so the end handle of
+                          # one span and the reference handle of the next do not
+                          # land on the same point at a shared node
 BADGE_PX = 16.0           # how far off the curve the continuity badge sits
 BADGE_R = 8.0             # half its hit area
 NORMAL = QColor("#5b6472")
@@ -110,14 +114,40 @@ class LengthItem(AnnotationItem):
         w, h = metrics.horizontalAdvance(self.label), metrics.height()
         return QRectF(centre.x() - w / 2 - 3, centre.y() - h / 2, w + 6, h)
 
+    def _inset_point(self, from_end):
+        """A point HANDLE_INSET pixels along the line from one of its ends,
+        never past the middle."""
+        pts = list(reversed(self.points)) if from_end else self.points
+        limit = max(1, len(pts) // 2)
+        walked, previous = 0.0, pts[0]
+        for point in pts[1:limit + 1]:
+            walked += math.hypot(point.x() - previous.x(), point.y() - previous.y())
+            previous = point
+            if walked >= HANDLE_INSET:
+                break
+        return previous
+
     def handle_rect(self):
-        """The grab handle, at the REFERENCE end. Only that end can move: the
-        other one is the segment's own end node."""
-        p = self.points[0]
+        """The grab handle at the REFERENCE end -- drag it to measure from
+        somewhere else."""
+        p = self._inset_point(False)
         return QRectF(p.x() - HANDLE_R, p.y() - HANDLE_R, 2 * HANDLE_R, 2 * HANDLE_R)
 
+    def end_handle_rect(self):
+        """The grab handle at the far end -- drag it to change the length."""
+        p = self._inset_point(True)
+        return QRectF(p.x() - HANDLE_R, p.y() - HANDLE_R, 2 * HANDLE_R, 2 * HANDLE_R)
+
+    def grab_at(self, local):
+        """Which handle, if either, a point in item coordinates is on."""
+        if self.handle_rect().contains(local):
+            return "reference"
+        if self.editable and self.end_handle_rect().contains(local):
+            return "length"
+        return None
+
     def hoverMoveEvent(self, event):
-        if self.handle_rect().contains(event.pos()):
+        if self.grab_at(event.pos()):
             self.setCursor(Qt.OpenHandCursor)
         elif self.editable:
             self.setCursor(Qt.IBeamCursor)
@@ -144,6 +174,7 @@ class LengthItem(AnnotationItem):
         stroker.setWidth(10.0)
         path.addPath(stroker.createStroke(line))
         path.addEllipse(self.handle_rect().adjusted(-2, -2, 2, 2))
+        path.addEllipse(self.end_handle_rect().adjusted(-2, -2, 2, 2))
         return path
 
     def _head(self, tip, towards, painter):
@@ -441,43 +472,49 @@ def _pack_levels(spans):
     return assigned
 
 
-def sample_between(model, s_from, s_to, per_segment=SAMPLES_PER_SEGMENT):
-    """(x, y, theta, kappa) along the profile between two ARC LENGTHS.
+def sample_between(model, s_from, s_to, px=1.0):
+    """x, y, theta arrays along the profile between two ARC LENGTHS.
 
     Spans do not have to start on a node: while a dimension's reference end is
     being dragged it slides freely along the curve, so the span is cut wherever
-    the cursor projects to.
+    the cursor projects to. Kept as numpy arrays -- a dimension redrawn on every
+    mouse move cannot afford per-point trigonometry in Python.
     """
-    out, covered = [], 0.0
+    xs, ys, thetas, covered = [], [], [], 0.0
     for solved in model.solved:
         lo = max(s_from - covered, 0.0)
         hi = min(s_to - covered, solved.L)
         if hi > lo + 1e-12:
-            n = max(4, int(round(per_segment * (hi - lo) / max(solved.L, 1e-12))))
+            # to the resolution it will be seen at, not a fixed count: a
+            # segment 20 px long does not need the sampling of one 2000 px long
+            n = int(round((hi - lo) / px / PX_PER_SAMPLE))
+            n = max(MIN_SAMPLES, min(n, MAX_SAMPLES))
             ss = np.linspace(lo, hi, n)
-            x, y, theta, kappa = evaluate(solved.start.x, solved.start.y,
-                                          solved.start.theta, solved.k0,
-                                          solved.k1, solved.L, ss)
-            piece = [(float(x[j]), float(y[j]), float(theta[j]), float(kappa[j]))
-                     for j in range(len(ss))]
-            out.extend(piece[1:] if out else piece)      # shared point once
+            x, y, theta, _ = evaluate(solved.start.x, solved.start.y,
+                                      solved.start.theta, solved.k0, solved.k1,
+                                      solved.L, ss)
+            cut = 1 if xs else 0                  # the shared node only once
+            xs.append(x[cut:])
+            ys.append(y[cut:])
+            thetas.append(theta[cut:])
         covered += solved.L
-    return out
+    if not xs:
+        return None, None, None
+    return (np.concatenate(xs), np.concatenate(ys), np.concatenate(thetas))
 
 
 def span_geometry(model, s_from, s_to, side, offset, px, anchor):
     """The offset line and its two curve ends, in item-local PIXELS."""
-    samples = sample_between(model, s_from, s_to)
-    if len(samples) < 2:
+    x, y, theta = sample_between(model, s_from, s_to, px)
+    if x is None or len(x) < 2:
         return None, None
     ax, ay = anchor
-    points, ends = [], []
-    for index, (x, y, theta, _) in enumerate(samples):
-        lx, ly = (x - ax) / px, -(y - ay) / px
-        points.append(QPointF(lx + math.cos(theta + side) * offset,
-                              ly - math.sin(theta + side) * offset))
-        if index in (0, len(samples) - 1):
-            ends.append(QPointF(lx, ly))
+    lx = (x - ax) / px
+    ly = -(y - ay) / px
+    ox = lx + np.cos(theta + side) * offset
+    oy = ly - np.sin(theta + side) * offset
+    points = [QPointF(a, b) for a, b in zip(ox.tolist(), oy.tolist())]
+    ends = [QPointF(lx[0], ly[0]), QPointF(lx[-1], ly[-1])]
     return points, ends
 
 
