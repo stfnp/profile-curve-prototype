@@ -34,7 +34,7 @@ from PySide6.QtWidgets import (QApplication, QGraphicsEllipseItem,
                                QTableWidget, QTableWidgetItem, QVBoxLayout,
                                QWidget)
 
-from dimensions import AnnotationItem, RadiusItem, radius_items
+from dimensions import AnnotationItem, annotation_items
 from inspector import SegmentInspector
 from model import KINDS, ProfileModel, describe
 from profile import evaluate
@@ -411,7 +411,9 @@ class EditorWindow(QMainWindow):
         edit.show()
         edit.setFocus()
         self._editor = edit
-        self.hint.setText("enter a radius, Esc to cancel")
+        self.hint.setText(f"enter a value for "
+                          f"{self.model.segments[index].constraints[slot].quantity}"
+                          ", Esc to cancel")
 
     def _close_editor(self):
         editor, self._editor = self._editor, None
@@ -429,8 +431,9 @@ class EditorWindow(QMainWindow):
         except ValueError:
             self.hint.setText(f"{text!r} is not a number")
             return
+        quantity = self.model.segments[index].constraints[slot].quantity
         message = self.model.set_value(index, slot, value)
-        self.hint.setText(message or f"radius set to {value:g}")
+        self.hint.setText(message or f"{quantity} set to {value:g}")
 
     def _picked(self, index):
         """A click on the canvas: select that segment's row, or clear."""
@@ -540,7 +543,7 @@ class EditorWindow(QMainWindow):
         for _, item in self.dim_items:
             self.scene.removeItem(item)
         self.dim_items = []
-        for index, item in radius_items(self.model, self.view.px):
+        for index, item in annotation_items(self.model, self.view.px):
             self.scene.addItem(item)
             self.dim_items.append((index, item))
         sel = self.selected

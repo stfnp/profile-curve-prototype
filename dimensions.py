@@ -29,13 +29,14 @@ a minus on the sine.
 
 import math
 
+import numpy as np
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import (QBrush, QColor, QFont, QFontMetricsF,
                            QPainterPath, QPainterPathStroker, QPen,
                            QPolygonF)
 from PySide6.QtWidgets import QGraphicsItem
 
-from constraints import RADIUS_QUANTITIES, is_continuous, to_radius
+from constraints import (RADIUS_QUANTITIES, is_continuous, plan, to_radius)
 from profile import evaluate
 
 INSET_PX = 26.0           # how far INTO its own segment an end dimension sits
@@ -43,8 +44,13 @@ INSET_MAX = 0.30          # ... but never more than this fraction of a short one
 ARROW_PX = 46.0           # length of the dimension arrow
 HEAD_PX = 8.0             # arrowhead
 GAP_PX = 9.0              # from the arrow tail to the label
-BADGE_PX = 19.0           # how far off the curve the continuity badge sits
-BADGE_R = 8.0             # its radius
+LENGTH_PX = 32.0          # how far outside the curve a length dimension runs
+SAMPLES_PER_SEGMENT = 28  # points along the offset line, per segment spanned
+LEVEL_STEP_PX = 22.0      # how much further out each stacked span sits
+TICK_GAP_PX = 24.0        # witness ticks start out here, clear of any "=" badge
+TICK_OVER_PX = 4.0        # and reach this far past the dimension line
+BADGE_PX = 15.0           # how far off the curve the continuity badge sits
+BADGE_R = 7.5             # its radius
 NORMAL = QColor("#5b6472")
 HIGHLIGHT = QColor("#11418c")
 FONT_PT = 8
@@ -68,6 +74,107 @@ class AnnotationItem(QGraphicsItem):
     @property
     def color(self):
         return HIGHLIGHT if self.selected else NORMAL
+
+
+class LengthItem(AnnotationItem):
+    """An arc-length dimension: the curve itself, pushed outwards.
+
+    A length is a span ALONG the curve, so a straight dimension line between the
+    two nodes would be labelled with a number it does not have. This follows the
+    shape instead, the way a drawing dimensions an arc length. It runs outside
+    the bend, where radius arrows (which point inwards) are not.
+    """
+
+    def __init__(self, points, ends, segment, slot, value):
+        super().__init__(segment, slot, editable=value is not None)
+        self.points = points      # the offset line, in item-local PIXELS
+        self.ends = ends          # the two matching points on the curve
+        self.value = value
+        if self.editable:
+            self.setCursor(Qt.IBeamCursor)
+
+    @property
+    def label(self):
+        return f"L{abs(self.value):.4g}" if self.value is not None else "L"
+
+    def _font(self):
+        font = QFont()
+        font.setPointSize(FONT_PT)
+        font.setItalic(not self.editable)
+        return font
+
+    def label_rect(self):
+        centre = self.points[len(self.points) // 2]
+        metrics = QFontMetricsF(self._font())
+        w, h = metrics.horizontalAdvance(self.label), metrics.height()
+        return QRectF(centre.x() - w / 2 - 3, centre.y() - h / 2, w + 6, h)
+
+    def boundingRect(self):
+        xs = [p.x() for p in self.points + self.ends]
+        ys = [p.y() for p in self.points + self.ends]
+        return QRectF(min(xs), min(ys), max(xs) - min(xs),
+                      max(ys) - min(ys)).united(self.label_rect()).adjusted(-8, -8, 8, 8)
+
+    def shape(self):
+        path = QPainterPath()
+        # union, not odd-even: the label sits ON the dimension line, and the
+        # default fill rule would turn that overlap into a hole
+        path.setFillRule(Qt.WindingFill)
+        path.addRoundedRect(self.label_rect().adjusted(-3, -3, 3, 3), 3, 3)
+        line = QPainterPath(self.points[0])
+        for point in self.points[1:]:
+            line.lineTo(point)
+        stroker = QPainterPathStroker()
+        stroker.setWidth(10.0)
+        path.addPath(stroker.createStroke(line))
+        return path
+
+    def _head(self, tip, towards, painter):
+        dx, dy = tip.x() - towards.x(), tip.y() - towards.y()
+        n = math.hypot(dx, dy) or 1.0
+        ux, uy = dx / n, dy / n
+        px, py = -uy, ux
+        wing = HEAD_PX * 0.42
+        painter.drawPolygon(QPolygonF([
+            tip,
+            QPointF(tip.x() - ux * HEAD_PX + px * wing, tip.y() - uy * HEAD_PX + py * wing),
+            QPointF(tip.x() - ux * HEAD_PX - px * wing, tip.y() - uy * HEAD_PX - py * wing),
+        ]))
+
+    def paint(self, painter, option, widget=None):
+        color = self.color
+        pen = QPen(color)
+        pen.setWidthF(1.1)
+        painter.setPen(pen)
+        painter.setBrush(Qt.NoBrush)
+
+        # Witness ticks. They start a good way out rather than at the curve:
+        # a continuity badge sits just outside the node, and an extension line
+        # drawn from the curve would go straight through it.
+        for curve, out in zip(self.ends, (self.points[0], self.points[-1])):
+            dx, dy = out.x() - curve.x(), out.y() - curve.y()
+            n = math.hypot(dx, dy) or 1.0
+            ux, uy = dx / n, dy / n
+            painter.drawLine(
+                QPointF(curve.x() + ux * TICK_GAP_PX, curve.y() + uy * TICK_GAP_PX),
+                QPointF(out.x() + ux * TICK_OVER_PX, out.y() + uy * TICK_OVER_PX))
+
+        line = QPainterPath(self.points[0])
+        for point in self.points[1:]:
+            line.lineTo(point)
+        painter.drawPath(line)
+
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QBrush(color))
+        self._head(self.points[0], self.points[1], painter)
+        self._head(self.points[-1], self.points[-2], painter)
+
+        box = self.label_rect()
+        painter.setFont(self._font())
+        painter.setBrush(QBrush(QColor(255, 255, 255, 235)))
+        painter.drawRoundedRect(box, 3, 3)
+        painter.setPen(QPen(color))
+        painter.drawText(box, Qt.AlignCenter, self.label)
 
 
 class ContinuityItem(AnnotationItem):
@@ -154,6 +261,9 @@ class RadiusItem(AnnotationItem):
         """Only the label and the arrow are clickable, not the bounding box."""
         _, tail, box = self.geometry()
         path = QPainterPath()
+        # union, not odd-even: the label sits ON the dimension line, and the
+        # default fill rule would turn that overlap into a hole
+        path.setFillRule(Qt.WindingFill)
         path.addRoundedRect(box.adjusted(-3, -3, 3, 3), 3, 3)
         stroker = QPainterPathStroker()
         stroker.setWidth(12.0)
@@ -256,3 +366,126 @@ def radius_items(model, px=1.0):
             item.setPos(float(x[0]), float(y[0]))
             out.append((i, item))
     return out
+
+
+def _offset_side(model):
+    """Which side of the curve ALL length dimensions run on.
+
+    One side for the whole profile, not one per segment. Offsetting everything
+    consistently to the same side gives a parallel curve that never crosses the
+    original, and keeps a chain of dimensions on one side of the drawing -- with
+    a side per segment, an S-shaped profile ends up with half its chain above
+    the curve and half below, describing one continuous run from two directions.
+
+    The side is the outside of how the profile bends overall, so the ordinary
+    single-bend case still reads the way a drawing would do it.
+    """
+    turn = sum(0.5 * (s.k0 + s.k1) * s.L for s in model.solved)
+    return -math.pi / 2 if turn > 0.0 else math.pi / 2
+
+
+def _node_positions(model):
+    """(x, y) of every node, and the arc length from the start to each."""
+    points = [(model.start.x, model.start.y)]
+    lengths = [0.0]
+    for solved in model.solved:
+        points.append((solved.end.x, solved.end.y))
+        lengths.append(lengths[-1] + solved.L)
+    return points, lengths
+
+
+def _pack_levels(spans):
+    """Give each span a level so overlapping ones do not sit on top of
+    each other. Short spans are placed first and end up innermost, the way a
+    drawing keeps chain dimensions close and overall ones further out."""
+    levels = []          # the intervals already taken on each level
+    order = sorted(range(len(spans)), key=lambda k: spans[k][1] - spans[k][0])
+    assigned = [0] * len(spans)
+    for k in order:
+        lo, hi = spans[k]
+        for level, taken in enumerate(levels):
+            # spans that merely touch, as a chain of segment lengths does,
+            # share a level; only real overlap pushes one outwards
+            if all(hi <= a + 1e-9 or lo + 1e-9 >= b for a, b in taken):
+                taken.append((lo, hi))
+                assigned[k] = level
+                break
+        else:
+            levels.append([(lo, hi)])
+            assigned[k] = len(levels) - 1
+    return assigned
+
+
+def length_items(model, px=1.0):
+    """Arc-length dimensions, for any reference node.
+
+    A length is a span along the curve from its reference node to the end of
+    its segment; against PREV that is just the segment, against START it runs
+    over everything so far. The dimension line follows the curve either way,
+    offset outwards, and overlapping spans are stacked so a long one does not
+    sit on top of the short ones underneath it.
+    """
+    try:
+        plans = plan(model.start, model.segments)
+    except Exception:
+        return []
+    side = _offset_side(model)
+    points, cumulative = _node_positions(model)
+
+    found = []
+    for i, lowered in enumerate(plans):
+        if i >= len(model.solved):
+            break
+        for slot, low in enumerate(lowered):
+            if low.quantity != "length" or low.ref_node >= low.at_node:
+                continue
+            found.append((i, slot, low))
+    levels = _pack_levels([(cumulative[low.ref_node], cumulative[low.at_node])
+                           for _, _, low in found])
+
+    out = []
+    for k, (i, slot, low) in enumerate(found):
+        first, last = low.ref_node, low.at_node
+        run = model.solved[first:last]
+
+        ax, ay = points[first]
+        local = lambda vx, vy: ((vx - ax) / px, -(vy - ay) / px)
+
+        line, sharpest = [], 0.0
+        for j, solved in enumerate(run):
+            ss = np.linspace(0.0, solved.L, SAMPLES_PER_SEGMENT)
+            x, y, theta, kappa = evaluate(solved.start.x, solved.start.y,
+                                          solved.start.theta, solved.k0,
+                                          solved.k1, solved.L, ss)
+            sharpest = max(sharpest, float(np.max(np.abs(kappa))))
+            start_at = 1 if j else 0          # the shared node only once
+            for n in range(start_at, len(ss)):
+                line.append((float(x[n]), float(y[n]), float(theta[n])))
+
+        # Offsetting towards a centre of curvature cusps once it reaches it, so
+        # the innermost line is held back from that. The clamp applies to the
+        # base only: dragging the whole ladder in would stack every span on top
+        # of the others, and unreadable labels are worse than a kinked line.
+        base = LENGTH_PX
+        if sharpest > 1e-12:
+            base = min(base, 0.6 * (1.0 / sharpest) / px)
+        offset = base + levels[k] * LEVEL_STEP_PX
+
+        path = []
+        for vx, vy, th in line:
+            lx, ly = local(vx, vy)
+            path.append(QPointF(lx + math.cos(th + side) * offset,
+                                ly - math.sin(th + side) * offset))
+        ends = [QPointF(*local(*points[first])), QPointF(*local(*points[last]))]
+
+        constraint = model.segments[i].constraints[slot]
+        stored = None if callable(constraint.value) else float(constraint.value)
+        item = LengthItem(path, ends, i, slot, stored)
+        item.setPos(ax, ay)
+        out.append((i, item))
+    return out
+
+
+def annotation_items(model, px=1.0):
+    """Everything the canvas draws for the constraints of a profile."""
+    return radius_items(model, px) + length_items(model, px)
