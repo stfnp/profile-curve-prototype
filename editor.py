@@ -34,7 +34,7 @@ from PySide6.QtWidgets import (QApplication, QGraphicsEllipseItem,
                                QTableWidget, QTableWidgetItem, QVBoxLayout,
                                QWidget)
 
-from dimensions import RadiusItem, radius_items
+from dimensions import AnnotationItem, RadiusItem, radius_items
 from inspector import SegmentInspector
 from model import KINDS, ProfileModel, describe
 from profile import evaluate
@@ -190,7 +190,7 @@ class ProfileView(QGraphicsView):
                 if isinstance(item, SegmentItem):
                     index = item.index
                     break
-                if isinstance(item, RadiusItem):
+                if isinstance(item, AnnotationItem):
                     index = item.segment
                     break
             self._on_pick(index)          # None clears the selection
@@ -210,7 +210,7 @@ class ProfileView(QGraphicsView):
     def mouseDoubleClickEvent(self, event):
         if event.button() == Qt.LeftButton and self._on_edit is not None:
             for item in self.items(event.position().toPoint()):
-                if isinstance(item, RadiusItem):
+                if isinstance(item, AnnotationItem):
                     self._on_edit(item)
                     event.accept()
                     return
@@ -391,8 +391,9 @@ class EditorWindow(QMainWindow):
     def edit_dimension(self, item):
         """Open a value box on a radius label."""
         if not item.editable:
-            self.hint.setText("this radius is continuous -- give it a value in "
-                              "the panel first")
+            self.hint.setText("'=' marks a radius continuous with the previous "
+                              "segment -- switch it to a value in the panel to "
+                              "type one")
             return
         self._close_editor()
         index, slot = item.segment, item.slot

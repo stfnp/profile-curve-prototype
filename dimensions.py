@@ -1,8 +1,15 @@
 #!/usr/bin/env python3
 """
-dimensions.py -- drawing-style dimension items for the editor canvas.
+dimensions.py -- drawing-style annotation items for the editor canvas.
 
-Radius first: an arrow perpendicular to the curve, pointing the way the curve
+Two kinds, because there are two kinds of thing to show. A radius is a
+measurement of one segment, so it gets a dimension arrow. Continuity is not a
+measurement at all -- it is a RELATION between two segments meeting at a node --
+so it gets a small "=" badge at that node instead, the way a sketcher marks
+parallel or equal. Dressing continuity up as a dimension invited reading it as
+a number that could be typed, which it cannot.
+
+Radius: an arrow perpendicular to the curve, pointing the way the curve
 bends, labelled with the radius -- how a technical drawing dimensions an arc.
 Where it sits follows what the constraint is about: an arc has one radius all
 the way along, so it is dimensioned at the middle; a spiral's radius_start and
@@ -36,29 +43,79 @@ INSET_MAX = 0.30          # ... but never more than this fraction of a short one
 ARROW_PX = 46.0           # length of the dimension arrow
 HEAD_PX = 8.0             # arrowhead
 GAP_PX = 9.0              # from the arrow tail to the label
+BADGE_PX = 19.0           # how far off the curve the continuity badge sits
+BADGE_R = 8.0             # its radius
 NORMAL = QColor("#5b6472")
-DERIVED = QColor("#949cab")      # continuous: not a number you can type
 HIGHLIGHT = QColor("#11418c")
 FONT_PT = 8
+BADGE_FONT_PT = 9
 
 
-class RadiusItem(QGraphicsItem):
-    """An arrow from outside the curve to a point on it, labelled 'R<value>'."""
+class AnnotationItem(QGraphicsItem):
+    """Common base: knows which constraint it stands for, and whether it is
+    something the user can type into."""
 
-    def __init__(self, angle, radius, segment, slot, value, editable):
+    def __init__(self, segment, slot, editable):
         super().__init__()
-        self.angle = angle        # model-space direction from the curve inwards
-        self.radius = radius      # what the geometry has here, for the label
-        self.segment = segment    # which segment and slot this edits
+        self.segment = segment
         self.slot = slot
-        self.value = value        # what the constraint stores, for the edit box
         self.editable = editable
         self.selected = False
         self.setFlag(QGraphicsItem.ItemIgnoresTransformations, True)
         self.setAcceptHoverEvents(True)
+        self.setZValue(6)
+
+    @property
+    def color(self):
+        return HIGHLIGHT if self.selected else NORMAL
+
+
+class ContinuityItem(AnnotationItem):
+    """A node whose radius is taken from the previous segment, drawn as '='.
+
+    It sits on the OUTSIDE of the bend, opposite where a radius arrow would
+    point, so the two never land on top of each other at a shared node.
+    """
+
+    def __init__(self, angle, segment, slot):
+        super().__init__(segment, slot, editable=False)
+        self.angle = angle        # model-space direction away from the centre
+
+    def badge_rect(self):
+        ux, uy = math.cos(self.angle), -math.sin(self.angle)   # screen axes
+        return QRectF(ux * BADGE_PX - BADGE_R, uy * BADGE_PX - BADGE_R,
+                      2 * BADGE_R, 2 * BADGE_R)
+
+    def boundingRect(self):
+        return self.badge_rect().adjusted(-3, -3, 3, 3)
+
+    def shape(self):
+        path = QPainterPath()
+        path.addEllipse(self.badge_rect().adjusted(-2, -2, 2, 2))
+        return path
+
+    def paint(self, painter, option, widget=None):
+        rect = self.badge_rect()
+        painter.setPen(QPen(self.color, 1.1))
+        painter.setBrush(QBrush(QColor(255, 255, 255, 235)))
+        painter.drawEllipse(rect)
+        font = QFont()
+        font.setPointSize(BADGE_FONT_PT)
+        font.setBold(True)
+        painter.setFont(font)
+        painter.drawText(rect, Qt.AlignCenter, "=")
+
+
+class RadiusItem(AnnotationItem):
+    """An arrow from outside the curve to a point on it, labelled 'R<value>'."""
+
+    def __init__(self, angle, radius, segment, slot, value, editable):
+        super().__init__(segment, slot, editable)
+        self.angle = angle        # model-space direction from the curve inwards
+        self.radius = radius      # what the geometry has here, for the label
+        self.value = value        # what the constraint stores, for the edit box
         if editable:
             self.setCursor(Qt.IBeamCursor)
-        self.setZValue(6)
 
     @property
     def label(self):
@@ -71,8 +128,6 @@ class RadiusItem(QGraphicsItem):
     def _font(self):
         font = QFont()
         font.setPointSize(FONT_PT)
-        # a continuous radius is taken from the previous segment, not typed:
-        # show it as derived so it is not mistaken for an editable value
         font.setItalic(not self.editable)
         return font
 
@@ -108,10 +163,7 @@ class RadiusItem(QGraphicsItem):
         return path
 
     def paint(self, painter, option, widget=None):
-        if self.selected:
-            color = HIGHLIGHT
-        else:
-            color = NORMAL if self.editable else DERIVED
+        color = self.color
         (ux, uy), tail, box = self.geometry()
         head = QPointF(0.0, 0.0)
 
@@ -161,7 +213,7 @@ def radius_items(model, px=1.0):
         if i >= len(model.solved):
             break
         solved = model.solved[i]
-        for con in seg.constraints:
+        for slot, con in enumerate(seg.constraints):
             if con.quantity not in RADIUS_QUANTITIES:
                 continue
             if con.quantity == "radius_start":
@@ -171,10 +223,23 @@ def radius_items(model, px=1.0):
             else:
                 node, inwards = 0.5 * solved.L, 0.0   # an arc bends the same throughout
 
-            # what the dimension MEANS, taken at the constraint's own node
+            # what the annotation MEANS, taken at the constraint's own node
             kappa = evaluate(solved.start.x, solved.start.y, solved.start.theta,
                              solved.k0, solved.k1, solved.L, node)[3]
             radius = to_radius(float(kappa[0]))
+
+            if is_continuous(con):
+                # a relation at the node, not a measurement of this segment, so
+                # it belongs where the two segments meet -- the start node --
+                # and on the outside of the bend, clear of any radius arrow
+                x, y, theta, _ = evaluate(solved.start.x, solved.start.y,
+                                          solved.start.theta, solved.k0,
+                                          solved.k1, solved.L, 0.0)
+                outward = -math.pi / 2 if radius >= 0.0 else math.pi / 2
+                badge = ContinuityItem(float(theta[0]) + outward, i, slot)
+                badge.setPos(float(x[0]), float(y[0]))
+                out.append((i, badge))
+                continue
 
             # where it SITS, and the tangent to stand perpendicular to
             inset = min(INSET_PX * px, INSET_MAX * solved.L)
@@ -186,9 +251,8 @@ def radius_items(model, px=1.0):
             # still drawn, because it is the handle for editing the value.
             side = -math.pi / 2 if radius < 0.0 else math.pi / 2
             stored = None if callable(con.value) else float(con.value)
-            item = RadiusItem(float(theta[0]) + side, radius, i,
-                              seg.constraints.index(con), stored,
-                              editable=not is_continuous(con) and stored is not None)
+            item = RadiusItem(float(theta[0]) + side, radius, i, slot, stored,
+                              editable=stored is not None)
             item.setPos(float(x[0]), float(y[0]))
             out.append((i, item))
     return out
