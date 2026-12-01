@@ -23,9 +23,10 @@ import math
 import sys
 
 import numpy as np
-from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import (QBrush, QColor, QFont, QImage, QPainter, QPainterPath,
-                           QPainterPathStroker, QPen)
+from PySide6.QtCore import QModelIndex, QPointF, QRectF, Qt
+from PySide6.QtGui import (QBrush, QColor, QFont, QImage, QKeySequence,
+                           QPainter, QPainterPath, QPainterPathStroker,
+                           QPen, QShortcut)
 from PySide6.QtWidgets import (QApplication, QGraphicsEllipseItem,
                                QGraphicsPathItem, QGraphicsScene, QGraphicsView,
                                QHBoxLayout, QHeaderView, QLabel, QMainWindow,
@@ -74,6 +75,20 @@ class SegmentItem(QGraphicsPathItem):
         stroker = QPainterPathStroker()
         stroker.setWidth(HIT_PX * px)
         return stroker.createStroke(self.path())
+
+
+class SegmentTable(QTableWidget):
+    """A click past the last row clears the selection, like a click on empty
+    canvas does. Qt leaves the selection alone there, but it is how you get
+    back to appending at the end."""
+
+    def mousePressEvent(self, event):
+        if not self.indexAt(event.position().toPoint()).isValid():
+            self.clearSelection()
+            self.setCurrentIndex(QModelIndex())
+            event.accept()
+            return
+        super().mousePressEvent(event)
 
 
 class ProfileView(QGraphicsView):
@@ -221,6 +236,13 @@ class EditorWindow(QMainWindow):
         self.statusBar().addWidget(self.hint, 1)
         self.statusBar().addPermanentWidget(self.coords)
 
+        # Delete only fires while the list or the canvas has focus, so it stays
+        # available for text editing in the inspector's value fields
+        for widget in (self.table, self.view):
+            shortcut = QShortcut(QKeySequence.Delete, widget)
+            shortcut.setContext(Qt.WidgetWithChildrenShortcut)
+            shortcut.activated.connect(self._delete)
+
         self.view.fit()
         self.refresh()
 
@@ -237,7 +259,7 @@ class EditorWindow(QMainWindow):
         f.setPointSize(9)
         self.where.setFont(f)
 
-        self.table = QTableWidget(0, 4, box)
+        self.table = SegmentTable(0, 4, box)
         self.table.setHorizontalHeaderLabels(["#", "name", "type", "constraints"])
         self.table.verticalHeader().setVisible(False)
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
@@ -261,9 +283,9 @@ class EditorWindow(QMainWindow):
         self.undo_button.clicked.connect(self._undo)
         self.redo_button = QPushButton("Redo", box)
         self.redo_button.clicked.connect(self._redo)
-        self.deselect_button = QPushButton("Append at end", box)
-        self.deselect_button.clicked.connect(self.table.clearSelection)
-        tail.addWidget(self.deselect_button)
+        self.delete_button = QPushButton("Delete", box)
+        self.delete_button.clicked.connect(self._delete)
+        tail.addWidget(self.delete_button)
         tail.addStretch(1)
         tail.addWidget(self.undo_button)
         tail.addWidget(self.redo_button)
@@ -297,6 +319,21 @@ class EditorWindow(QMainWindow):
         if was_empty:
             self.view.fit(self._bounds())
 
+    def _delete(self):
+        i = self.selected
+        if i is None:
+            self.hint.setText("select a segment to delete")
+            return
+        name = self.model.segments[i].name or f"#{i}"
+        message = self.model.delete(i)
+        if message:
+            self.hint.setText(message)
+            return
+        note = self.model.note
+        self.hint.setText(f"deleted '{name}'" + (f" -- {note}" if note else ""))
+        if self.model.segments:                 # keep a neighbour selected
+            self.table.selectRow(min(i, len(self.model.segments) - 1))
+
     def _undo(self):
         self.hint.setText("undone" if self.model.undo() else "nothing to undo")
 
@@ -320,6 +357,7 @@ class EditorWindow(QMainWindow):
         self.hint.setText(text)
 
     def _selection_changed(self):
+        self.delete_button.setEnabled(self.selected is not None)
         self.update_selection()
         self.inspector.set_index(self.selected)
         self._update_where()
@@ -353,6 +391,7 @@ class EditorWindow(QMainWindow):
         self.update_selection()
         self.inspector.set_index(self.selected)
         self._update_where()
+        self.delete_button.setEnabled(self.selected is not None)
         self.undo_button.setEnabled(self.model.can_undo)
         self.redo_button.setEnabled(self.model.can_redo)
 

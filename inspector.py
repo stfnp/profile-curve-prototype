@@ -75,6 +75,9 @@ class SegmentInspector(QWidget):
             item = self.grid.takeAt(0)
             w = item.widget()
             if w is not None:
+                # unparent at once: deleteLater alone leaves it able to paint
+                # over the rebuilt row until the event loop collects it
+                w.setParent(None)
                 w.deleteLater()
 
     def _apply(self, call):

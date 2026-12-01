@@ -21,7 +21,7 @@ model allows.
 
 from dataclasses import replace
 
-from constraints import (ALLOWED, DOF, PREV, Constraint, Segment, State,
+from constraints import (ALLOWED, DOF, PREV, START, Constraint, Segment, State,
                          measure, solve_profile)
 
 KINDS = ("line", "arc", "spiral")
@@ -45,6 +45,7 @@ class ProfileModel:
         self.solved = []
         self.error = None
         self._listeners = []
+        self.note = ""          # a remark about the last successful edit
         self._undo = []
         self._redo = []
 
@@ -84,6 +85,7 @@ class ProfileModel:
         solve, not two. Undo and redo hold already-solved states, so stepping
         through history does not solve at all.
         """
+        self.note = ""
         solved, error = solve_profile(self.start, candidate)
         if error is not None:
             i, msg = error
@@ -126,6 +128,40 @@ class ProfileModel:
 
     def append(self, segment):
         return self.insert(len(self.segments), segment)
+
+    def delete(self, index):
+        """Remove a segment.
+
+        Constraints further down that referenced it BY NAME would dangle, so
+        they are frozen first: rewritten against START with the value they hold
+        right now, which keeps what they meant instead of breaking. PREV
+        references need nothing -- they are relative, so after the removal they
+        simply mean "continuous with whatever is in front of me now".
+        """
+        if not 0 <= index < len(self.segments):
+            return "nothing to delete"
+        name = self.segments[index].name
+        candidate, frozen = [], []
+        for i, seg in enumerate(self.segments):
+            if i == index:
+                continue
+            cons = list(seg.constraints)
+            if name and i > index:
+                for slot, con in enumerate(cons):
+                    if isinstance(con.reference, str) and con.reference == name:
+                        cons[slot] = Constraint(
+                            con.quantity,
+                            measure(con.quantity, START, i, self.segments,
+                                    self.start, self.solved),
+                            START)
+                        frozen.append(f"{seg.name or f'#{i}'}.{con.quantity}")
+            candidate.append(replace(seg, constraints=cons))
+
+        message = self._commit(candidate, "delete")
+        if message is None and frozen:
+            self.note = (f"froze {len(frozen)} constraint(s) that referenced "
+                         f"'{name}': {', '.join(frozen)}")
+        return message
 
     def _with_segment(self, i, seg):
         return self.segments[:i] + [seg] + self.segments[i + 1:]
