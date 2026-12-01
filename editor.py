@@ -1,52 +1,88 @@
 #!/usr/bin/env python3
 """
-editor.py -- prototype profile editor. Step 1: the canvas, still empty.
+editor.py -- prototype profile editor.
+
+Step 2: a segment list beside the canvas, with append and insert.
 
 The view works directly in model coordinates: x to the right, y UP, the same
 scale on both axes. Qt's scene y axis points down, so the view transform carries
 a -1 on y; everything above this line therefore talks in the units the profile
-is written in (cm, in the example), with no conversion anywhere else.
+is written in, with no conversion anywhere else. Items that must keep a constant
+screen size -- node dots, and later any text, which the flip would mirror -- are
+given ItemIgnoresTransformations.
 
     wheel         zoom about the cursor
     middle drag   pan
-    Home          fit / reset
+    Home          fit the profile
 
     python editor.py                 open the window
     python editor.py --shot out.png  render once and exit (for screenshots)
 """
 
+import math
 import sys
 
+import numpy as np
 from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen
-from PySide6.QtWidgets import (QApplication, QGraphicsScene, QGraphicsView,
-                               QLabel, QMainWindow)
+from PySide6.QtGui import (QBrush, QColor, QFont, QImage, QPainter, QPainterPath,
+                           QPainterPathStroker, QPen)
+from PySide6.QtWidgets import (QApplication, QGraphicsEllipseItem,
+                               QGraphicsPathItem, QGraphicsScene, QGraphicsView,
+                               QHBoxLayout, QHeaderView, QLabel, QMainWindow,
+                               QPushButton, QSplitter, QTableWidget,
+                               QTableWidgetItem, QVBoxLayout, QWidget)
+
+from model import KINDS, ProfileModel, describe
+from profile import evaluate
 
 BG = QColor("#fbfbfd")
 GRID = QColor("#e3e6ec")
 GRID_COARSE = QColor("#cdd3dd")
 AXIS = QColor("#9aa3b2")
+NODE = QColor("#2b3445")
+SELECTED = QColor("#111827")
+
+SEGMENT = QColor("#2f7fd4")          # the profile; selection shows as width alone
 
 PX_PER_GRID = 48          # aim for roughly this many pixels between grid lines
 START_SCALE = 8.0         # pixels per model unit on opening
+NODE_PX = 4.0             # node dot radius, in pixels, at any zoom
+HIT_PX = 12.0             # how wide a segment is to click on, in pixels
 
 
 def _nice(step):
     """Round a step up to the next 1, 2 or 5 times a power of ten."""
-    import math
     e = math.floor(math.log10(step)) if step > 0 else 0
     base = step / (10.0 ** e)
     nice = 1.0 if base <= 1.0 else 2.0 if base <= 2.0 else 5.0 if base <= 5.0 else 10.0
     return nice * (10.0 ** e)
 
 
+class SegmentItem(QGraphicsPathItem):
+    """One solved segment, pickable on the canvas."""
+
+    def __init__(self, path, index):
+        super().__init__(path)
+        self.index = index
+        self.setCursor(Qt.PointingHandCursor)
+
+    def shape(self):
+        """Widen the hit area: a 2 px curve is not clickable at any zoom."""
+        views = self.scene().views() if self.scene() else []
+        px = views[0].px if views else 1.0
+        stroker = QPainterPathStroker()
+        stroker.setWidth(HIT_PX * px)
+        return stroker.createStroke(self.path())
+
+
 class ProfileView(QGraphicsView):
     """A QGraphicsView in model coordinates: x right, y up, uniform scale."""
 
-    def __init__(self, scene, on_cursor=None):
+    def __init__(self, scene, on_cursor=None, on_pick=None):
         super().__init__(scene)
         self._pan = None
         self._on_cursor = on_cursor
+        self._on_pick = on_pick
         self.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
         self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
         self.setResizeAnchor(QGraphicsView.AnchorViewCenter)
@@ -56,16 +92,10 @@ class ProfileView(QGraphicsView):
         self.setMouseTracking(True)
         self.scale(START_SCALE, -START_SCALE)     # model y points up
 
-    # ---- coordinates ------------------------------------------------------
-
     @property
     def px(self):
         """Model units per pixel -- the one number most drawing code needs."""
         return 1.0 / abs(self.transform().m11())
-
-    def model_pos(self, view_pos):
-        p = self.mapToScene(view_pos.toPoint())
-        return QPointF(p.x(), p.y())
 
     # ---- background: grid and axes ---------------------------------------
 
@@ -73,12 +103,11 @@ class ProfileView(QGraphicsView):
         super().drawBackground(painter, rect)
         step = _nice(PX_PER_GRID * self.px)
         painter.setRenderHint(QPainter.Antialiasing, False)
-
-        for mult, color, width in ((1, GRID, 0.0), (5, GRID_COARSE, 0.0)):
+        for mult, color, width in ((1, GRID, 1.0), (5, GRID_COARSE, 1.2)):
             s = step * mult
             pen = QPen(color)
             pen.setCosmetic(True)
-            pen.setWidthF(1.0 if mult == 1 else 1.2)
+            pen.setWidthF(width)
             painter.setPen(pen)
             x = s * int(rect.left() / s) - s
             while x < rect.right() + s:
@@ -88,7 +117,6 @@ class ProfileView(QGraphicsView):
             while y < rect.bottom() + s:
                 painter.drawLine(QPointF(rect.left(), y), QPointF(rect.right(), y))
                 y += s
-
         pen = QPen(AXIS)
         pen.setCosmetic(True)
         pen.setWidthF(1.4)
@@ -98,20 +126,30 @@ class ProfileView(QGraphicsView):
 
     # ---- navigation -------------------------------------------------------
 
+    def _centre(self):
+        return self.mapToScene(self.viewport().rect().center())
+
     def wheelEvent(self, event):
         f = 1.0015 ** event.angleDelta().y()
         self.scale(f, f)
         self._report(event.position())
-
-    def _centre(self):
-        vp = self.viewport().rect().center()
-        return self.mapToScene(vp)
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MiddleButton:
             # remember the scene point grabbed; panning keeps it under the cursor
             self._pan = self.mapToScene(event.position().toPoint())
             self.setCursor(Qt.ClosedHandCursor)
+            event.accept()
+            return
+        if event.button() == Qt.LeftButton and self._on_pick is not None:
+            # topmost SegmentItem under the cursor; node dots sit above the
+            # curves, so pick by type rather than taking items()[0]
+            index = None
+            for item in self.items(event.position().toPoint()):
+                if isinstance(item, SegmentItem):
+                    index = item.index
+                    break
+            self._on_pick(index)          # None clears the selection
             event.accept()
             return
         super().mousePressEvent(event)
@@ -135,18 +173,23 @@ class ProfileView(QGraphicsView):
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key_Home:
-            self.reset_view()
+            self.fit()
             return
         super().keyPressEvent(event)
 
-    def reset_view(self):
-        self.resetTransform()
-        self.scale(START_SCALE, -START_SCALE)
-        self.centerOn(0.0, 0.0)
+    def fit(self, rect=None):
+        """Fit `rect` (model coords), keeping the y flip and equal scale."""
+        if rect is None or rect.isEmpty():
+            self.resetTransform()
+            self.scale(START_SCALE, -START_SCALE)
+            self.centerOn(0.0, 0.0)
+            return
+        m = 0.12 * max(rect.width(), rect.height(), 1e-9)
+        self.fitInView(rect.adjusted(-m, -m, m, m), Qt.KeepAspectRatio)
 
     def _report(self, view_pos):
         if self._on_cursor:
-            p = self.model_pos(view_pos)
+            p = self.mapToScene(view_pos.toPoint())
             self._on_cursor(p.x(), p.y(), self.px)
 
 
@@ -154,22 +197,214 @@ class EditorWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Profile editor -- prototype")
-        self.resize(1100, 700)
+        self.resize(1250, 740)
+        self.model = ProfileModel()
+        self.model.subscribe(self.refresh)
 
         self.scene = QGraphicsScene(self)
         self.scene.setSceneRect(QRectF(-5000, -5000, 10000, 10000))
-        self.view = ProfileView(self.scene, on_cursor=self._cursor)
-        self.setCentralWidget(self.view)
+        self.view = ProfileView(self.scene, on_cursor=self._cursor,
+                                on_pick=self._picked)
+        self.seg_items = []
+        self.node_items = []
 
-        self.hint = QLabel("empty profile", self)
+        split = QSplitter(Qt.Horizontal, self)
+        split.addWidget(self._panel())
+        split.addWidget(self.view)
+        split.setStretchFactor(1, 1)
+        split.setSizes([390, 860])
+        self.setCentralWidget(split)
+
+        self.hint = QLabel("", self)
         self.coords = QLabel("", self)
+        self.statusBar().addWidget(self.hint, 1)
+        self.statusBar().addPermanentWidget(self.coords)
+
+        self.view.fit()
+        self.refresh()
+
+    # ---- the panel --------------------------------------------------------
+
+    def _panel(self):
+        box = QWidget(self)
+        lay = QVBoxLayout(box)
+        lay.setContentsMargins(8, 8, 8, 8)
+
+        self.where = QLabel("", box)
+        self.where.setWordWrap(True)
         f = QFont()
         f.setPointSize(9)
-        for w in (self.hint, self.coords):
-            w.setFont(f)
-        self.statusBar().addWidget(self.hint)
-        self.statusBar().addPermanentWidget(self.coords)
-        self.view.reset_view()
+        self.where.setFont(f)
+
+        self.table = QTableWidget(0, 4, box)
+        self.table.setHorizontalHeaderLabels(["#", "name", "type", "constraints"])
+        self.table.verticalHeader().setVisible(False)
+        self.table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.table.setSelectionMode(QTableWidget.SingleSelection)
+        self.table.setEditTriggers(QTableWidget.NoEditTriggers)
+        h = self.table.horizontalHeader()
+        h.setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        h.setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        h.setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        h.setSectionResizeMode(3, QHeaderView.Stretch)
+        self.table.itemSelectionChanged.connect(self._selection_changed)
+
+        buttons = QHBoxLayout()
+        for kind in KINDS:
+            b = QPushButton(f"+ {kind}", box)
+            b.clicked.connect(lambda _=False, k=kind: self._add(k))
+            buttons.addWidget(b)
+
+        tail = QHBoxLayout()
+        self.undo_button = QPushButton("Undo", box)
+        self.undo_button.clicked.connect(self._undo)
+        self.redo_button = QPushButton("Redo", box)
+        self.redo_button.clicked.connect(self._redo)
+        self.deselect_button = QPushButton("Append at end", box)
+        self.deselect_button.clicked.connect(self.table.clearSelection)
+        tail.addWidget(self.deselect_button)
+        tail.addStretch(1)
+        tail.addWidget(self.undo_button)
+        tail.addWidget(self.redo_button)
+
+        lay.addWidget(self.table, 1)
+        lay.addWidget(self.where)
+        lay.addLayout(buttons)
+        lay.addLayout(tail)
+        return box
+
+    # ---- edits ------------------------------------------------------------
+
+    @property
+    def insert_at(self):
+        """Insert after the selected segment; append when nothing is selected."""
+        sel = self.selected
+        return len(self.model.segments) if sel is None else sel + 1
+
+    def _add(self, kind):
+        was_empty = not self.model.segments
+        at = self.insert_at
+        err = self.model.insert(at, self.model.default_segment(kind))
+        if err:
+            self.hint.setText(err)
+            return
+        self.hint.setText(f"inserted {kind} at position {at}")
+        self.table.selectRow(at)
+        if was_empty:
+            self.view.fit(self._bounds())
+
+    def _undo(self):
+        self.hint.setText("undone" if self.model.undo() else "nothing to undo")
+
+    def _redo(self):
+        self.hint.setText("redone" if self.model.redo() else "nothing to redo")
+
+    def _picked(self, index):
+        """A click on the canvas: select that segment's row, or clear."""
+        if index is None:
+            self.table.clearSelection()
+        else:
+            self.table.selectRow(index)
+        self.view.setFocus()
+
+    @property
+    def selected(self):
+        rows = self.table.selectionModel().selectedRows()
+        return rows[0].row() if rows else None
+
+    def _selection_changed(self):
+        self.update_selection()
+        self._update_where()
+
+    def _update_where(self):
+        i = self.selected
+        if i is None:
+            self.where.setText("Nothing selected -- a new segment is appended at "
+                               "the end.")
+        else:
+            name = self.model.segments[i].name or f"#{i}"
+            self.where.setText(f"A new segment is inserted after '{name}', "
+                               f"at position {i + 1}.")
+
+    # ---- rendering --------------------------------------------------------
+
+    def _bounds(self):
+        pts = [(self.model.start.x, self.model.start.y)]
+        for s in self.model.solved:
+            ss = np.linspace(0, s.L, 48)
+            x, y, _, _ = evaluate(s.start.x, s.start.y, s.start.theta,
+                                  s.k0, s.k1, s.L, ss)
+            pts.extend(zip(x, y))
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        return QRectF(min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys))
+
+    def refresh(self):
+        self.refresh_table()
+        self.rebuild_scene()
+        self.update_selection()
+        self._update_where()
+        self.undo_button.setEnabled(self.model.can_undo)
+        self.redo_button.setEnabled(self.model.can_redo)
+
+    def refresh_table(self):
+        keep = self.selected
+        self.table.blockSignals(True)
+        self.table.setRowCount(len(self.model.segments))
+        for i, seg in enumerate(self.model.segments):
+            text = ",  ".join(describe(c) for c in seg.constraints)
+            for col, value in enumerate((str(i), seg.name, seg.kind, text)):
+                item = QTableWidgetItem(value)
+                if col == 3:
+                    item.setToolTip(text)
+                self.table.setItem(i, col, item)
+        self.table.blockSignals(False)
+        if keep is not None and keep < self.table.rowCount():
+            self.table.selectRow(keep)
+
+    def rebuild_scene(self):
+        """Recreate the items. Only on a model change -- never on selection,
+        which would delete the very item whose click is being handled."""
+        self.scene.clear()
+        self.seg_items = []
+        self.node_items = []
+
+        for i, s in enumerate(self.model.solved):
+            ss = np.linspace(0, s.L, 160)
+            x, y, _, _ = evaluate(s.start.x, s.start.y, s.start.theta,
+                                  s.k0, s.k1, s.L, ss)
+            path = QPainterPath(QPointF(x[0], y[0]))
+            for j in range(1, len(ss)):
+                path.lineTo(x[j], y[j])
+            item = SegmentItem(path, i)
+            self.scene.addItem(item)
+            self.seg_items.append(item)
+
+        nodes = [(self.model.start.x, self.model.start.y)]
+        nodes += [(s.end.x, s.end.y) for s in self.model.solved]
+        for nx, ny in nodes:
+            dot = QGraphicsEllipseItem(-NODE_PX, -NODE_PX, 2 * NODE_PX, 2 * NODE_PX)
+            dot.setPos(nx, ny)
+            # constant screen size, and immune to the y flip
+            dot.setFlag(QGraphicsEllipseItem.ItemIgnoresTransformations, True)
+            dot.setPen(QPen(Qt.white, 1.2))
+            dot.setZValue(5)
+            self.scene.addItem(dot)
+            self.node_items.append(dot)
+
+    def update_selection(self):
+        """Restyle existing items -- cheap, and safe during a click."""
+        sel = self.selected
+        for i, item in enumerate(self.seg_items):
+            pen = QPen(SEGMENT)
+            pen.setCosmetic(True)
+            pen.setWidthF(4.5 if i == sel else 2.4)
+            pen.setCapStyle(Qt.RoundCap)
+            item.setPen(pen)
+            item.setZValue(2 if i == sel else 1)
+        for k, dot in enumerate(self.node_items):
+            on_sel = sel is not None and k in (sel, sel + 1)
+            dot.setBrush(QBrush(SELECTED if on_sel else NODE))
 
     def _cursor(self, x, y, px):
         self.coords.setText(f"x {x:8.2f}   y {y:8.2f}      {1 / px:.2f} px/unit")
@@ -180,6 +415,10 @@ def main(argv):
     win = EditorWindow()
     if "--shot" in argv:                       # render once, no event loop
         path = argv[argv.index("--shot") + 1]
+        for kind in ("line", "arc", "spiral", "line"):
+            win.model.append(win.model.default_segment(kind))
+        win.table.clearSelection()
+        win.view.fit(win._bounds())
         win.show()
         app.processEvents()
         img = QImage(win.size(), QImage.Format_ARGB32)

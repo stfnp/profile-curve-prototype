@@ -414,6 +414,13 @@ def _solve(seg, st, lin, pos, ref, max_turn_rad):
                                "turn limit")
         u = at(best[1])
         L, k0, k1 = _unpack(u, ref) if u[0] > 0 else (0.0, 0.0, 0.0)
+        if L > 0 and best[0] < 1e-10:
+            # a curve does reach the point -- it was rejected for looping, so say
+            # that rather than claiming the point itself is out of reach
+            raise SegmentError(f"end point ({xt:.4g}, {yt:.4g}) is only reachable "
+                               f"by turning {np.degrees(max_turn(k0, k1, L)):.0f} deg "
+                               f"within the segment, more than the "
+                               f"{np.degrees(max_turn_rad):.0f} deg limit")
         txt = ""
         if L > 0:
             x, y, _ = end_point(st, k0, k1, L)
