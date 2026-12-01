@@ -66,6 +66,8 @@ class AnnotationItem(QGraphicsItem):
     """Common base: knows which constraint it stands for, and whether it is
     something the user can type into."""
 
+    category = "?"            # which "Show ..." switch governs it
+
     def __init__(self, segment, slot, editable):
         super().__init__()
         self.segment = segment
@@ -89,6 +91,8 @@ class LengthItem(AnnotationItem):
     shape instead, the way a drawing dimensions an arc length. It runs outside
     the bend, where radius arrows (which point inwards) are not.
     """
+
+    category = "length"
 
     def __init__(self, points, ends, segment, slot, value):
         super().__init__(segment, slot, editable=value is not None)
@@ -242,9 +246,11 @@ class ContinuityItem(AnnotationItem):
     together on the inside leaves the two families clear of each other.
     """
 
+    category = "radius"       # it constrains a radius, just not to a number
+
     def __init__(self, angle, segment, slot):
         super().__init__(segment, slot, editable=False)
-        self.angle = angle        # model-space direction away from the centre
+        self.angle = angle        # model-space direction towards the centre
 
     def badge_rect(self):
         ux, uy = math.cos(self.angle), -math.sin(self.angle)   # screen axes
@@ -271,6 +277,8 @@ class ContinuityItem(AnnotationItem):
 
 class RadiusItem(AnnotationItem):
     """An arrow from outside the curve to a point on it, labelled 'R<value>'."""
+
+    category = "radius"
 
     def __init__(self, angle, radius, segment, slot, value, editable):
         super().__init__(segment, slot, editable)

@@ -32,8 +32,8 @@ from PySide6.QtWidgets import (QApplication, QGraphicsEllipseItem,
                                QGraphicsPathItem, QGraphicsScene, QGraphicsView,
                                QHBoxLayout, QHeaderView, QLabel, QLineEdit,
                                QMainWindow, QPushButton, QSplitter,
-                               QTableWidget, QTableWidgetItem, QVBoxLayout,
-                               QWidget)
+                               QCheckBox, QFrame, QTableWidget,
+                               QTableWidgetItem, QVBoxLayout, QWidget)
 
 from constraints import PREV, START, Constraint, Segment
 from dimensions import (AnnotationItem, LengthItem, annotation_items,
@@ -106,6 +106,46 @@ class InlineEdit(QLineEdit):
     def focusOutEvent(self, event):
         super().focusOutEvent(event)
         self._on_cancel()          # clicking away abandons the edit
+
+
+class FilterBar(QFrame):
+    """The "Show ..." switches, sitting over the top-left of the canvas.
+
+    Unchecked, a kind of constraint is drawn only for the selected segment --
+    everything at once is more than anyone can read. Checked, it is drawn for
+    the whole profile.
+    """
+
+    KINDS = (("radius", "Show radius", True),
+             ("length", "Show length", True),
+             ("angle", "Show angles", False),
+             ("position", "Show positions", False))
+
+    def __init__(self, parent, on_change):
+        super().__init__(parent)
+        self.setObjectName("filterBar")
+        self.setStyleSheet("#filterBar { background: rgba(255, 255, 255, 205);"
+                           " border: 1px solid #d5dae3; border-radius: 4px; }")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(9, 6, 11, 6)
+        layout.setSpacing(1)
+        font = QFont()
+        font.setPointSize(8)
+        self.boxes = {}
+        for key, text, ready in self.KINDS:
+            box = QCheckBox(text, self)
+            box.setFont(font)
+            box.setEnabled(ready)
+            if not ready:
+                box.setToolTip("nothing drawn for these yet")
+            box.toggled.connect(on_change)
+            layout.addWidget(box)
+            self.boxes[key] = box
+        self.adjustSize()
+
+    def shows(self, category):
+        box = self.boxes.get(category)
+        return bool(box is not None and box.isChecked())
 
 
 class SegmentTable(QTableWidget):
@@ -311,6 +351,11 @@ class EditorWindow(QMainWindow):
                                 on_scale=self.rebuild_dimensions,
                                 on_edit=self.edit_dimension,
                                 on_handle=self.handle_drag)
+        # parented to the view, not its viewport: the viewport repaints the
+        # scene over anything placed inside it
+        self.filters = FilterBar(self.view, self.apply_filter)
+        self.filters.move(12, 12)
+        self.filters.raise_()
         self.seg_items = []
         self.node_items = []
         self.dim_items = []
@@ -799,9 +844,15 @@ class EditorWindow(QMainWindow):
         for index, item in annotation_items(self.model, self.view.px):
             self.scene.addItem(item)
             self.dim_items.append((index, item))
+        self.apply_filter()
+
+    def apply_filter(self):
+        """Who gets drawn: everything of a checked kind, plus whatever belongs
+        to the selected segment."""
         sel = self.selected
         for index, item in self.dim_items:
             item.selected = index == sel
+            item.setVisible(self.filters.shows(item.category) or index == sel)
 
     def update_selection(self):
         """Restyle existing items -- cheap, and safe during a click."""
@@ -816,8 +867,8 @@ class EditorWindow(QMainWindow):
         for k, dot in enumerate(self.node_items):
             on_sel = sel is not None and k in (sel, sel + 1)
             dot.setBrush(QBrush(SELECTED if on_sel else NODE))
-        for index, item in self.dim_items:
-            item.selected = index == sel
+        self.apply_filter()
+        for _, item in self.dim_items:
             item.update()
 
     def _cursor(self, x, y, px):
