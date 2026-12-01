@@ -229,6 +229,36 @@ class ProfileModel:
         cons[slot] = Constraint(q, value, reference)
         return self._commit(self._with_constraints(i, cons), "reference")
 
+    def set_reference_to_node(self, i, slot, node):
+        """Point a slot at a node of the profile, by index.
+
+        The three reference forms come out of one gesture: node 0 is START, the
+        segment's own start node is PREV, and anything between is the name of
+        the segment that ends there -- given one if it has none, since that is
+        the moment the name starts carrying weight.
+        """
+        if not 0 <= node <= i:
+            return "a constraint can only look back"
+        segments = list(self.segments)
+        if node == 0:
+            reference = START
+        elif node == i:
+            reference = PREV
+        else:
+            target = segments[node - 1]
+            reference = target.name or self._unique_name(target.kind)
+            if not target.name:
+                segments[node - 1] = replace(target, name=reference)
+
+        cons = list(segments[i].constraints)
+        quantity = cons[slot].quantity
+        cons[slot] = Constraint(
+            quantity,
+            measure(quantity, reference, i, segments, self.start, self.solved),
+            reference)
+        segments[i] = replace(segments[i], constraints=cons)
+        return self._commit(segments, "reference")
+
     def set_type(self, i, kind):
         """Change the segment type. Promoting keeps the shape: the constraints
         that still apply are kept and the new slots are measured off the current

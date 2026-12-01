@@ -15,7 +15,8 @@ given ItemIgnoresTransformations.
     middle drag   pan
     Home          fit the profile
 
-    python editor.py                 open the window
+    python editor.py                 open the window on a small demo profile
+    python editor.py --empty         open it on a blank canvas instead
     python editor.py --shot out.png  render once and exit (for screenshots)
 """
 
@@ -23,7 +24,7 @@ import math
 import sys
 
 import numpy as np
-from PySide6.QtCore import QModelIndex, QPointF, QRectF, Qt
+from PySide6.QtCore import QModelIndex, QPointF, QRectF, Qt, QTimer
 from PySide6.QtGui import (QBrush, QColor, QFont, QImage, QKeySequence,
                            QPainter, QPainterPath, QPainterPathStroker,
                            QPen, QShortcut)
@@ -34,7 +35,9 @@ from PySide6.QtWidgets import (QApplication, QGraphicsEllipseItem,
                                QTableWidget, QTableWidgetItem, QVBoxLayout,
                                QWidget)
 
-from dimensions import AnnotationItem, annotation_items
+from constraints import PREV, START, Constraint, Segment
+from dimensions import (AnnotationItem, LengthItem, annotation_items,
+                        span_geometry)
 from inspector import SegmentInspector
 from model import KINDS, ProfileModel, describe
 from profile import evaluate
@@ -51,6 +54,10 @@ SEGMENT = QColor("#2f7fd4")          # the profile; selection shows as width alo
 PX_PER_GRID = 48          # aim for roughly this many pixels between grid lines
 START_SCALE = 8.0         # pixels per model unit on opening
 NODE_PX = 4.0             # node dot radius, in pixels, at any zoom
+TARGET_PX = 7.0           # ... and while it is a drop target for a reference
+TARGET = QColor("#2f7fd4")
+SNAP_PX = 26.0            # how close a drop has to be to settle on a node
+OFF_CURVE_PX = 110.0      # further than this from the profile abandons the drag
 HIT_PX = 12.0             # how wide a segment is to click on, in pixels
 
 
@@ -116,13 +123,15 @@ class ProfileView(QGraphicsView):
     """A QGraphicsView in model coordinates: x right, y up, uniform scale."""
 
     def __init__(self, scene, on_cursor=None, on_pick=None, on_scale=None,
-                 on_edit=None):
+                 on_edit=None, on_handle=None):
         super().__init__(scene)
         self._pan = None
         self._on_cursor = on_cursor
         self._on_pick = on_pick
         self._on_scale = on_scale
         self._on_edit = on_edit
+        self._on_handle = on_handle       # (phase, item, view_pos)
+        self._dragging = False
         self.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
         self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
         self.setResizeAnchor(QGraphicsView.AnchorViewCenter)
@@ -182,6 +191,16 @@ class ProfileView(QGraphicsView):
             self.setCursor(Qt.ClosedHandCursor)
             event.accept()
             return
+        if event.button() == Qt.LeftButton and self._on_handle is not None:
+            for item in self.items(event.position().toPoint()):
+                if isinstance(item, LengthItem):
+                    local = self.item_local(item, event.position())
+                    if local is not None and item.handle_rect().contains(local):
+                        if self._on_handle("press", item, event.position()):
+                            self._dragging = True
+                            event.accept()
+                            return
+                    break
         if event.button() == Qt.LeftButton and self._on_pick is not None:
             # topmost SegmentItem under the cursor; node dots sit above the
             # curves, so pick by type rather than taking items()[0]
@@ -198,7 +217,20 @@ class ProfileView(QGraphicsView):
             return
         super().mousePressEvent(event)
 
+    def item_local(self, item, view_pos):
+        """A viewport point in an item's own coordinates.
+
+        mapFromScene is wrong for items that ignore transformations -- their
+        local axes are device pixels -- so go through the device transform.
+        """
+        transform, ok = item.deviceTransform(self.viewportTransform()).inverted()
+        return transform.map(QPointF(view_pos)) if ok else None
+
     def mouseMoveEvent(self, event):
+        if self._dragging:
+            self._on_handle("move", None, event.position())
+            event.accept()
+            return
         if self._pan is not None:
             under = self.mapToScene(event.position().toPoint())
             self.centerOn(self._centre() + (self._pan - under))
@@ -217,6 +249,11 @@ class ProfileView(QGraphicsView):
         super().mouseDoubleClickEvent(event)
 
     def mouseReleaseEvent(self, event):
+        if self._dragging and event.button() == Qt.LeftButton:
+            self._dragging = False
+            self._on_handle("release", None, event.position())
+            event.accept()
+            return
         if event.button() == Qt.MiddleButton and self._pan is not None:
             self._pan = None
             self.unsetCursor()
@@ -266,11 +303,13 @@ class EditorWindow(QMainWindow):
         self.view = ProfileView(self.scene, on_cursor=self._cursor,
                                 on_pick=self._picked,
                                 on_scale=self.rebuild_dimensions,
-                                on_edit=self.edit_dimension)
+                                on_edit=self.edit_dimension,
+                                on_handle=self.handle_drag)
         self.seg_items = []
         self.node_items = []
         self.dim_items = []
         self._editor = None
+        self._ref_drag = None
 
         split = QSplitter(Qt.Horizontal, self)
         split.addWidget(self._panel())
@@ -387,6 +426,123 @@ class EditorWindow(QMainWindow):
 
     def _redo(self):
         self.hint.setText("redone" if self.model.redo() else "nothing to redo")
+
+    # ---- dragging a dimension's reference end -----------------------------
+
+    def handle_drag(self, phase, item, view_pos):
+        if phase == "press":
+            return self._ref_drag_start(item)
+        if phase == "move":
+            self._ref_drag_move(view_pos)
+        else:
+            self._ref_drag_end()
+        return True
+
+    def _profile_samples(self):
+        """The whole profile in viewport pixels, with each point's arc length.
+
+        Cached when a drag starts: the geometry cannot change until it ends.
+        """
+        xs, ys, ss, covered = [], [], [], 0.0
+        for solved in self.model.solved:
+            t = np.linspace(0.0, solved.L, 40)
+            x, y, _, _ = evaluate(solved.start.x, solved.start.y,
+                                  solved.start.theta, solved.k0, solved.k1,
+                                  solved.L, t)
+            for j in range(len(t)):
+                point = self.view.mapFromScene(float(x[j]), float(y[j]))
+                xs.append(point.x())
+                ys.append(point.y())
+                ss.append(covered + float(t[j]))
+            covered += solved.L
+        return np.array(xs), np.array(ys), np.array(ss)
+
+    def _node_arc_lengths(self):
+        out, covered = [0.0], 0.0
+        for solved in self.model.solved:
+            covered += solved.L
+            out.append(covered)
+        return out
+
+    def _ref_drag_start(self, item):
+        i = item.segment
+        nodes = self._node_arc_lengths()
+        self._ref_drag = {
+            "item": item, "segment": i, "slot": item.slot,
+            "valid": list(range(i + 1)), "nodes": nodes,
+            "limit": nodes[i],              # cannot pass its own start node
+            "samples": self._profile_samples(),
+            "candidate": None, "off": False,
+        }
+        for node in self._ref_drag["valid"]:
+            dot = self.node_items[node]
+            dot.setRect(-TARGET_PX, -TARGET_PX, 2 * TARGET_PX, 2 * TARGET_PX)
+            dot.setBrush(QBrush(TARGET))
+        self.hint.setText("drag along the profile; it measures from where you "
+                          "let go")
+        return True
+
+    def _ref_drag_move(self, view_pos):
+        drag = self._ref_drag
+        if drag is None:
+            return
+        xs, ys, ss = drag["samples"]
+        squared = (xs - view_pos.x()) ** 2 + (ys - view_pos.y()) ** 2
+        nearest = int(np.argmin(squared))
+        drag["off"] = math.sqrt(float(squared[nearest])) > OFF_CURVE_PX
+        here = min(max(float(ss[nearest]), 0.0), drag["limit"])
+
+        # settle onto a node when close, since that is where it has to end up
+        best, best_gap = None, SNAP_PX
+        for node in drag["valid"]:
+            gap = abs(here - drag["nodes"][node]) / max(self.view.px, 1e-12)
+            if gap < best_gap:
+                best, best_gap = node, gap
+        if best is not None:
+            here = drag["nodes"][best]
+        drag["candidate"] = best
+        drag["where"] = here
+
+        item = drag["item"]
+        points, ends = span_geometry(self.model, here, item.span[1], item.side,
+                                     item.offset, item.px, item.anchor)
+        if points is not None:
+            item.prepareGeometryChange()
+            item.points, item.ends = points, ends
+            item.update()
+
+        for node in drag["valid"]:
+            self.node_items[node].setBrush(
+                QBrush(SELECTED if node == best else TARGET))
+        if drag["off"]:
+            self.hint.setText("off the profile -- release to leave it as it was")
+        else:
+            span = item.span[1] - here
+            self.hint.setText(f"length would be {span:.4g}")
+
+    def _ref_drag_end(self):
+        drag, self._ref_drag = self._ref_drag, None
+        for dot in self.node_items:                     # back to plain dots
+            dot.setRect(-NODE_PX, -NODE_PX, 2 * NODE_PX, 2 * NODE_PX)
+        self.update_selection()
+        if drag is None or drag["off"]:
+            self.rebuild_dimensions()                   # undo the preview
+            self.hint.setText("reference unchanged")
+            return
+        node = drag["candidate"]
+        if node is None:                                # nearest valid node
+            gaps = [abs(drag["where"] - drag["nodes"][n]) for n in drag["valid"]]
+            node = drag["valid"][gaps.index(min(gaps))]
+        message = self.model.set_reference_to_node(drag["segment"], drag["slot"],
+                                                   node)
+        if message:
+            self.rebuild_dimensions()
+            self.hint.setText(message)
+        else:
+            where = ("the start" if node == 0 else
+                     "the previous node" if node == drag["segment"] else
+                     f"'{self.model.segments[node - 1].name}'")
+            self.hint.setText(f"now measured from {where}")
 
     def edit_dimension(self, item):
         """Open a value box on a radius label."""
@@ -571,16 +727,47 @@ class EditorWindow(QMainWindow):
         self.coords.setText(f"x {x:8.2f}   y {y:8.2f}      {1 / px:.2f} px/unit")
 
 
+DEMO = [
+    Segment("line", [Constraint("length", 12.0)], name="fade"),
+    Segment("spiral", [Constraint("radius_start", 0.0, PREV),
+                       Constraint("radius_end", 45.0),
+                       Constraint("length", 26.0)], name="working"),
+    Segment("arc", [Constraint("radius", 0.0, PREV),
+                    Constraint("length", 20.0)], name="hold"),
+    # measured from a named node, and bending back the other way
+    Segment("spiral", [Constraint("radius_start", 0.0, PREV),
+                       Constraint("radius_end", -60.0),
+                       Constraint("length", 44.0, "working")], name="reflex"),
+    # an overall length: this one ends 90 along the whole profile
+    Segment("line", [Constraint("length", 90.0, START)], name="tip"),
+]
+
+
+def load_demo(model):
+    """Open with something to look at, rather than an empty canvas.
+
+    Between them these cover all three segment types, radii both as a value and
+    continuous, and lengths measured from the previous node, from a named one
+    and from the start.
+    """
+    for segment in DEMO:
+        message = model.append(segment)
+        if message:                            # never expected, but say so
+            print(message)
+            return
+
+
 def main(argv):
     app = QApplication(argv)
     win = EditorWindow()
+    if "--empty" not in argv:
+        load_demo(win.model)
+        win.table.clearSelection()
     if "--shot" in argv:                       # render once, no event loop
         path = argv[argv.index("--shot") + 1]
-        for kind in ("line", "arc", "spiral", "line"):
-            win.model.append(win.model.default_segment(kind))
-        win.table.clearSelection()
-        win.view.fit(win._bounds())
         win.show()
+        app.processEvents()
+        win.view.fit(win._bounds())
         app.processEvents()
         img = QImage(win.size(), QImage.Format_ARGB32)
         win.render(img)
@@ -588,6 +775,8 @@ def main(argv):
         print(f"wrote {path}")
         return 0
     win.show()
+    # after show, so the viewport has its real size to fit into
+    QTimer.singleShot(0, lambda: win.view.fit(win._bounds()))
     return app.exec()
 
 

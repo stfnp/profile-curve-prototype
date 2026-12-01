@@ -1,0 +1,58 @@
+# Byte-compiled / optimized
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# Distribution / packaging
+build/
+dist/
+sdist/
+wheels/
+*.egg-info/
+*.egg
+.eggs/
+MANIFEST
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+.python-version
+
+# Installer / tooling caches
+pip-wheel-metadata/
+.cache/
+.ruff_cache/
+.mypy_cache/
+.pytype/
+.pyre/
+
+# Testing and coverage
+.pytest_cache/
+.tox/
+.nox/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+nosetests.xml
+
+# Notebooks
+.ipynb_checkpoints/
+
+# Editors and OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
+
+# Matplotlib/Qt output written by the example scripts. The plots that are
+# checked in are tracked already, so this only catches new ones.
+/*.png
+!/profile.png
+!/rails_arc.png
+!/rails_reflex.png
+!/rails_working.png

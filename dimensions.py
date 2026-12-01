@@ -47,14 +47,15 @@ GAP_PX = 9.0              # from the arrow tail to the label
 LENGTH_PX = 32.0          # how far outside the curve a length dimension runs
 SAMPLES_PER_SEGMENT = 28  # points along the offset line, per segment spanned
 LEVEL_STEP_PX = 22.0      # how much further out each stacked span sits
-TICK_GAP_PX = 24.0        # witness ticks start out here, clear of any "=" badge
+TICK_GAP_PX = 8.0         # the usual small gap between feature and witness line
 TICK_OVER_PX = 4.0        # and reach this far past the dimension line
-BADGE_PX = 15.0           # how far off the curve the continuity badge sits
-BADGE_R = 7.5             # its radius
+HANDLE_R = 5.0            # the grab handle at a dimension's reference end
+BADGE_PX = 16.0           # how far off the curve the continuity badge sits
+BADGE_R = 8.0             # half its hit area
 NORMAL = QColor("#5b6472")
 HIGHLIGHT = QColor("#11418c")
 FONT_PT = 8
-BADGE_FONT_PT = 9
+BADGE_FONT_PT = 12
 
 
 class AnnotationItem(QGraphicsItem):
@@ -109,6 +110,21 @@ class LengthItem(AnnotationItem):
         w, h = metrics.horizontalAdvance(self.label), metrics.height()
         return QRectF(centre.x() - w / 2 - 3, centre.y() - h / 2, w + 6, h)
 
+    def handle_rect(self):
+        """The grab handle, at the REFERENCE end. Only that end can move: the
+        other one is the segment's own end node."""
+        p = self.points[0]
+        return QRectF(p.x() - HANDLE_R, p.y() - HANDLE_R, 2 * HANDLE_R, 2 * HANDLE_R)
+
+    def hoverMoveEvent(self, event):
+        if self.handle_rect().contains(event.pos()):
+            self.setCursor(Qt.OpenHandCursor)
+        elif self.editable:
+            self.setCursor(Qt.IBeamCursor)
+        else:
+            self.unsetCursor()
+        super().hoverMoveEvent(event)
+
     def boundingRect(self):
         xs = [p.x() for p in self.points + self.ends]
         ys = [p.y() for p in self.points + self.ends]
@@ -127,6 +143,7 @@ class LengthItem(AnnotationItem):
         stroker = QPainterPathStroker()
         stroker.setWidth(10.0)
         path.addPath(stroker.createStroke(line))
+        path.addEllipse(self.handle_rect().adjusted(-2, -2, 2, 2))
         return path
 
     def _head(self, tip, towards, painter):
@@ -159,29 +176,39 @@ class LengthItem(AnnotationItem):
                 QPointF(curve.x() + ux * TICK_GAP_PX, curve.y() + uy * TICK_GAP_PX),
                 QPointF(out.x() + ux * TICK_OVER_PX, out.y() + uy * TICK_OVER_PX))
 
-        line = QPainterPath(self.points[0])
-        for point in self.points[1:]:
-            line.lineTo(point)
-        painter.drawPath(line)
+        # The label interrupts the dimension line, the way a drawing breaks it
+        # for the text -- rather than hiding the line behind a filled box.
+        gap = self.label_rect().adjusted(-3, -2, 3, 2)
+        covered = [n for n, point in enumerate(self.points) if gap.contains(point)]
+        if covered:
+            runs = (self.points[:min(covered)], self.points[max(covered) + 1:])
+        else:
+            runs = (self.points,)
+        for run in runs:
+            if len(run) < 2:
+                continue
+            line = QPainterPath(run[0])
+            for point in run[1:]:
+                line.lineTo(point)
+            painter.drawPath(line)
 
         painter.setPen(Qt.NoPen)
         painter.setBrush(QBrush(color))
         self._head(self.points[0], self.points[1], painter)
         self._head(self.points[-1], self.points[-2], painter)
 
-        box = self.label_rect()
         painter.setFont(self._font())
-        painter.setBrush(QBrush(QColor(255, 255, 255, 235)))
-        painter.drawRoundedRect(box, 3, 3)
         painter.setPen(QPen(color))
-        painter.drawText(box, Qt.AlignCenter, self.label)
+        painter.setBrush(Qt.NoBrush)
+        painter.drawText(self.label_rect(), Qt.AlignCenter, self.label)
 
 
 class ContinuityItem(AnnotationItem):
     """A node whose radius is taken from the previous segment, drawn as '='.
 
-    It sits on the OUTSIDE of the bend, opposite where a radius arrow would
-    point, so the two never land on top of each other at a shared node.
+    It sits on the INSIDE of the bend, the way radius arrows do. Length
+    dimensions run along the outside, so keeping the two curvature-ish marks
+    together on the inside leaves the two families clear of each other.
     """
 
     def __init__(self, angle, segment, slot):
@@ -202,15 +229,13 @@ class ContinuityItem(AnnotationItem):
         return path
 
     def paint(self, painter, option, widget=None):
-        rect = self.badge_rect()
-        painter.setPen(QPen(self.color, 1.1))
-        painter.setBrush(QBrush(QColor(255, 255, 255, 235)))
-        painter.drawEllipse(rect)
         font = QFont()
         font.setPointSize(BADGE_FONT_PT)
         font.setBold(True)
         painter.setFont(font)
-        painter.drawText(rect, Qt.AlignCenter, "=")
+        painter.setPen(QPen(self.color))
+        painter.setBrush(Qt.NoBrush)
+        painter.drawText(self.badge_rect(), Qt.AlignCenter, "=")
 
 
 class RadiusItem(AnnotationItem):
@@ -297,9 +322,8 @@ class RadiusItem(AnnotationItem):
         ]))
 
         painter.setFont(self._font())
-        painter.setBrush(QBrush(QColor(255, 255, 255, 215)))
-        painter.drawRoundedRect(box, 3, 3)
         painter.setPen(QPen(color))
+        painter.setBrush(Qt.NoBrush)
         painter.drawText(box, Qt.AlignCenter, self.label)
 
 
@@ -345,8 +369,9 @@ def radius_items(model, px=1.0):
                 x, y, theta, _ = evaluate(solved.start.x, solved.start.y,
                                           solved.start.theta, solved.k0,
                                           solved.k1, solved.L, 0.0)
-                outward = -math.pi / 2 if radius >= 0.0 else math.pi / 2
-                badge = ContinuityItem(float(theta[0]) + outward, i, slot)
+                # the same side a radius arrow would point: towards the centre
+                inward = -math.pi / 2 if radius < 0.0 else math.pi / 2
+                badge = ContinuityItem(float(theta[0]) + inward, i, slot)
                 badge.setPos(float(x[0]), float(y[0]))
                 out.append((i, badge))
                 continue
@@ -416,6 +441,46 @@ def _pack_levels(spans):
     return assigned
 
 
+def sample_between(model, s_from, s_to, per_segment=SAMPLES_PER_SEGMENT):
+    """(x, y, theta, kappa) along the profile between two ARC LENGTHS.
+
+    Spans do not have to start on a node: while a dimension's reference end is
+    being dragged it slides freely along the curve, so the span is cut wherever
+    the cursor projects to.
+    """
+    out, covered = [], 0.0
+    for solved in model.solved:
+        lo = max(s_from - covered, 0.0)
+        hi = min(s_to - covered, solved.L)
+        if hi > lo + 1e-12:
+            n = max(4, int(round(per_segment * (hi - lo) / max(solved.L, 1e-12))))
+            ss = np.linspace(lo, hi, n)
+            x, y, theta, kappa = evaluate(solved.start.x, solved.start.y,
+                                          solved.start.theta, solved.k0,
+                                          solved.k1, solved.L, ss)
+            piece = [(float(x[j]), float(y[j]), float(theta[j]), float(kappa[j]))
+                     for j in range(len(ss))]
+            out.extend(piece[1:] if out else piece)      # shared point once
+        covered += solved.L
+    return out
+
+
+def span_geometry(model, s_from, s_to, side, offset, px, anchor):
+    """The offset line and its two curve ends, in item-local PIXELS."""
+    samples = sample_between(model, s_from, s_to)
+    if len(samples) < 2:
+        return None, None
+    ax, ay = anchor
+    points, ends = [], []
+    for index, (x, y, theta, _) in enumerate(samples):
+        lx, ly = (x - ax) / px, -(y - ay) / px
+        points.append(QPointF(lx + math.cos(theta + side) * offset,
+                              ly - math.sin(theta + side) * offset))
+        if index in (0, len(samples) - 1):
+            ends.append(QPointF(lx, ly))
+    return points, ends
+
+
 def length_items(model, px=1.0):
     """Arc-length dimensions, for any reference node.
 
@@ -448,19 +513,8 @@ def length_items(model, px=1.0):
         first, last = low.ref_node, low.at_node
         run = model.solved[first:last]
 
-        ax, ay = points[first]
-        local = lambda vx, vy: ((vx - ax) / px, -(vy - ay) / px)
-
-        line, sharpest = [], 0.0
-        for j, solved in enumerate(run):
-            ss = np.linspace(0.0, solved.L, SAMPLES_PER_SEGMENT)
-            x, y, theta, kappa = evaluate(solved.start.x, solved.start.y,
-                                          solved.start.theta, solved.k0,
-                                          solved.k1, solved.L, ss)
-            sharpest = max(sharpest, float(np.max(np.abs(kappa))))
-            start_at = 1 if j else 0          # the shared node only once
-            for n in range(start_at, len(ss)):
-                line.append((float(x[n]), float(y[n]), float(theta[n])))
+        anchor = points[first]
+        sharpest = max((max(abs(sv.k0), abs(sv.k1)) for sv in run), default=0.0)
 
         # Offsetting towards a centre of curvature cusps once it reaches it, so
         # the innermost line is held back from that. The clamp applies to the
@@ -471,17 +525,18 @@ def length_items(model, px=1.0):
             base = min(base, 0.6 * (1.0 / sharpest) / px)
         offset = base + levels[k] * LEVEL_STEP_PX
 
-        path = []
-        for vx, vy, th in line:
-            lx, ly = local(vx, vy)
-            path.append(QPointF(lx + math.cos(th + side) * offset,
-                                ly - math.sin(th + side) * offset))
-        ends = [QPointF(*local(*points[first])), QPointF(*local(*points[last]))]
+        path, ends = span_geometry(model, cumulative[first], cumulative[last],
+                                   side, offset, px, anchor)
+        if path is None:
+            continue
 
         constraint = model.segments[i].constraints[slot]
         stored = None if callable(constraint.value) else float(constraint.value)
         item = LengthItem(path, ends, i, slot, stored)
-        item.setPos(ax, ay)
+        item.setPos(*anchor)
+        # kept so the span can be rebuilt while its reference end is dragged
+        item.span = (cumulative[first], cumulative[last])
+        item.side, item.offset, item.px, item.anchor = side, offset, px, anchor
         out.append((i, item))
     return out
 
