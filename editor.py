@@ -37,7 +37,7 @@ from PySide6.QtWidgets import (QApplication, QGraphicsEllipseItem,
 
 from constraints import PREV, START, Constraint, Segment
 from dimensions import (AngleItem, AnnotationItem, ContinuityItem, LengthItem,
-                        angle_geometry, annotation_items, span_geometry)
+                        PositionItem, annotation_items, span_geometry)
 from inspector import SegmentInspector
 from model import KINDS, ProfileModel, describe
 from profile import evaluate
@@ -384,7 +384,7 @@ class EditorWindow(QMainWindow):
         self._editor = None
         self._ref_drag = None
         self._len_drag = None
-        self._ang_drag = None
+        self._node_drag = None
         self._live_refresh = False
 
         split = QSplitter(Qt.Horizontal, self)
@@ -513,15 +513,16 @@ class EditorWindow(QMainWindow):
                 return self._len_drag_start(item, view_pos)
             if which == "reference":
                 # one gesture, two meanings: a length measures from a place
-                # anywhere along the curve, an angle only ever from a node
-                if isinstance(item, AngleItem):
-                    return self._ang_drag_start(item)
+                # anywhere ALONG the curve, so it slides; an angle or a
+                # cartesian offset only ever from a node, so it hops
+                if isinstance(item, (AngleItem, PositionItem)):
+                    return self._node_drag_start(item)
                 return self._ref_drag_start(item)
             return False
         if self._len_drag is not None:
             move, end = self._len_drag_move, self._len_drag_end
-        elif self._ang_drag is not None:
-            move, end = self._ang_drag_move, self._ang_drag_end
+        elif self._node_drag is not None:
+            move, end = self._node_drag_move, self._node_drag_end
         else:
             move, end = self._ref_drag_move, self._ref_drag_end
         if phase == "move":
@@ -712,34 +713,33 @@ class EditorWindow(QMainWindow):
             self.hint.setText("now measured from "
                               + self._reference_name(drag["segment"], node))
 
-    # ---- dragging an angle's tangent, which changes its reference ---------
+    # ---- dropping a mark's reference on another node ----------------------
+    #
+    # An angle is taken hold of by its tangent, a cartesian offset by its
+    # reference witness line. Both are the line drawn FROM the node being
+    # measured from, both can only land on a node, and both re-form without
+    # the solver -- so one drag serves them, and each mark says for itself
+    # which nodes it could use and how it looks against one.
 
-    def _ang_drag_start(self, item):
-        """Take hold of the tangent. Every earlier node is a drop target.
-
-        Not quite every one: a node whose tangent is parallel to the one being
-        constrained gives a mark with no vertex and so nothing to draw, and
-        dropping on it would leave a constraint you cannot see. Those are left
-        out until a narrow angle has a drawing of its own.
-        """
-        i, at = item.segment, item.segment + 1
-        valid = [n for n in range(i + 1)
-                 if angle_geometry(self.model, n, at, self.view.px) is not None]
+    def _node_drag_start(self, item):
+        valid = item.drop_targets(self.model, self.view.px)
         if not valid:
-            self.hint.setText("no other node to measure this angle from")
+            self.hint.setText(f"no other node to measure this "
+                              f"{item.noun} from")
             return False
-        self._ang_drag = {"item": item, "segment": i, "slot": item.slot,
-                          "at": at, "valid": valid, "origin": item.ref_node,
-                          "candidate": None}
+        self._node_drag = {"item": item, "segment": item.segment,
+                           "slot": item.slot, "valid": valid,
+                           "origin": item.ref_node, "candidate": None}
         for node in valid:
             dot = self.node_items[node]
             dot.setRect(-TARGET_PX, -TARGET_PX, 2 * TARGET_PX, 2 * TARGET_PX)
             dot.setBrush(QBrush(TARGET))
-        self.hint.setText("drop the tangent on a node to measure from it")
+        self.hint.setText(f"drop it on a node to measure the {item.noun} "
+                          f"from there")
         return True
 
-    def _ang_drag_move(self, view_pos):
-        drag = self._ang_drag
+    def _node_drag_move(self, view_pos):
+        drag = self._node_drag
         if drag is None:
             return
         # the cursor is out in open space, not on the curve, so go by plain
@@ -754,10 +754,10 @@ class EditorWindow(QMainWindow):
 
         # re-referencing keeps the geometry and re-measures the value, so the
         # preview costs no solve at all -- only the mark is laid out again
-        showing = drag["candidate"] if drag["candidate"] is not None else drag["origin"]
-        shape = angle_geometry(self.model, showing, drag["at"], self.view.px)
-        if shape is not None:
-            drag["item"].retarget(*shape)
+        item = drag["item"]
+        item.retarget_to(self.model,
+                         best if drag["candidate"] is not None else drag["origin"],
+                         self.view.px)
         for node in drag["valid"]:
             self.node_items[node].setBrush(
                 QBrush(SELECTED if node == drag["candidate"] else TARGET))
@@ -765,11 +765,11 @@ class EditorWindow(QMainWindow):
             self.hint.setText("not near a node -- release to leave it as it was")
         else:
             self.hint.setText(
-                f"angle would be {drag['item'].turn:.4g}\u00b0 from "
+                f"{item.noun} would be {item.label} from "
                 f"{self._reference_name(drag['segment'], best)}")
 
-    def _ang_drag_end(self):
-        drag, self._ang_drag = self._ang_drag, None
+    def _node_drag_end(self):
+        drag, self._node_drag = self._node_drag, None
         for dot in self.node_items:                     # back to plain dots
             dot.setRect(-NODE_PX, -NODE_PX, 2 * NODE_PX, 2 * NODE_PX)
         self.update_selection()
@@ -784,7 +784,7 @@ class EditorWindow(QMainWindow):
             self.rebuild_dimensions()
             self.hint.setText(message)
         else:
-            self.hint.setText(f"angle now measured from "
+            self.hint.setText(f"{drag['item'].noun} now measured from "
                               f"{self._reference_name(drag['segment'], node)}")
 
     def edit_dimension(self, item):

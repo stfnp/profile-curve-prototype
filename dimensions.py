@@ -58,6 +58,7 @@ MIN_SAMPLES, MAX_SAMPLES = 6, 48
 LEVEL_STEP_PX = 22.0      # how much further out each stacked span sits
 TICK_GAP_PX = 8.0         # the usual small gap between feature and witness line
 TICK_OVER_PX = 4.0        # and reach this far past the dimension line
+LINE_GRAB_PX = 7.0        # how wide a draggable line is to grab, in pixels
 HANDLE_R = 5.0            # the grab handles at a dimension's two ends
 HANDLE_INSET = 11.0       # ... set this far into the span, so the end handle of
                           # one span and the reference handle of the next do not
@@ -98,6 +99,25 @@ class AnnotationItem(QGraphicsItem):
         later needs no change there.
         """
         return None
+
+    @property
+    def noun(self):
+        """What the mark measures, for a sentence about it."""
+        return self.category
+
+    def drop_targets(self, model, px=1.0):
+        """Nodes this mark could be measured from instead. Empty unless its
+        reference can be dragged from one node to another."""
+        return []
+
+    def retarget_to(self, model, node, px=1.0):
+        """Re-form the mark against another reference node, in place.
+
+        Changing a reference does not move the profile -- the value is
+        re-measured to the same geometry -- so a drag previews itself without
+        the solver being asked anything. False if it has no shape there.
+        """
+        return False
 
 
 class LengthItem(AnnotationItem):
@@ -605,7 +625,6 @@ def annotation_items(model, px=1.0):
 ANGLE_R_MIN = 30.0        # never a smaller measuring arc than this
 TAIL_PX = 15.0            # how far the drawn tangent runs on past the arc
 LABEL_GAP_PX = 13.0
-TANGENT_GRAB_PX = 7.0     # how wide the tangent line is to grab, in pixels
 MIN_TURN_DEG = 0.6        # below this the two tangents are parallel
 
 
@@ -733,19 +752,28 @@ class AngleItem(AnnotationItem):
         point = _along(self.meet, bisector, radius + LABEL_GAP_PX + half)
         return QRectF(point.x() - w / 2, point.y() - h / 2, w, h)
 
-    def retarget(self, anchor, meet, to_at, theta_ref, theta_at):
-        """Re-form the mark against another reference node, in place.
+    noun = "angle"
 
-        Changing the reference does not move the profile -- the value is
-        re-measured to the same geometry -- so a drag can preview itself
-        without the solver being asked anything.
-        """
+    def drop_targets(self, model, px=1.0):
+        """Every earlier node -- except one whose tangent is parallel to the
+        constrained one, which has no vertex and so nothing to draw. Dropping
+        there would leave a constraint you could not see."""
+        at = self.segment + 1
+        return [n for n in range(self.segment + 1)
+                if angle_geometry(model, n, at, px) is not None]
+
+    def retarget_to(self, model, node, px=1.0):
+        shape = angle_geometry(model, node, self.segment + 1, px)
+        if shape is None:
+            return False
+        anchor, meet, to_at, theta_ref, theta_at = shape
         self.prepareGeometryChange()
         self.meet, self.to_at = meet, to_at
         self.theta_ref, self.theta_at = theta_ref, theta_at
         self.turn = math.degrees(theta_at - theta_ref)
-        self.setPos(*anchor)
+        self.setPos(*anchor)      # the mark hangs off the node it measures from
         self.update()
+        return True
 
     def tangent_path(self):
         """The drawn tangent, which is also what you grab to re-reference."""
@@ -760,7 +788,7 @@ class AngleItem(AnnotationItem):
         that IS the reference, and a short handle on a line this long would be
         a worse thing to hunt for."""
         stroker = QPainterPathStroker()
-        stroker.setWidth(2 * TANGENT_GRAB_PX)
+        stroker.setWidth(2 * LINE_GRAB_PX)
         if stroker.createStroke(self.tangent_path()).contains(local):
             return "reference"
         return None
@@ -936,6 +964,7 @@ class PositionItem(AnnotationItem):
         self.base = base          # the baseline: a local y for x, an x for y
         self.shown = shown        # the offset the geometry HAS, for the label
         self.value = value        # what the constraint stores, for the edit box
+        self.ref_node = None      # filled in by the builder, for dragging
         if self.editable:
             self.setCursor(Qt.IBeamCursor)
 
@@ -990,6 +1019,74 @@ class PositionItem(AnnotationItem):
         return (QPointF(t, self.base) if self.axis == "x"
                 else QPointF(self.base, t))
 
+    def _witness(self, which):
+        """One witness line, from a node out to the baseline, or None if the
+        node is already as good as on it.
+
+        which is 0 for the reference end, 1 for the constrained one. They
+        start clear of the node rather than on it, the way the length ticks
+        do, so a badge or an arrowhead at the node is not drawn through.
+        """
+        node = self.frm if which == 0 else QPointF(0.0, 0.0)
+        end = self._line()[which]
+        dx, dy = end.x() - node.x(), end.y() - node.y()
+        reach = math.hypot(dx, dy)
+        if reach < TICK_GAP_PX + TICK_OVER_PX:
+            return None
+        ux, uy = dx / reach, dy / reach
+        return (QPointF(node.x() + ux * TICK_GAP_PX, node.y() + uy * TICK_GAP_PX),
+                QPointF(end.x() + ux * TICK_OVER_PX, end.y() + uy * TICK_OVER_PX))
+
+    def reference_path(self):
+        """The witness line at the reference end -- what you grab to measure
+        from somewhere else."""
+        line = self._witness(0)
+        if line is None:
+            return None
+        path = QPainterPath(line[0])
+        path.lineTo(line[1])
+        return path
+
+    def grab_at(self, local):
+        """That one witness line is the reference: it is drawn from the node
+        being measured FROM, so dragging it to another node says exactly what
+        it looks like it says. The other witness belongs to the constrained
+        node, which is fixed by whichever segment owns the constraint."""
+        path = self.reference_path()
+        if path is None:
+            return None
+        stroker = QPainterPathStroker()
+        stroker.setWidth(2 * LINE_GRAB_PX)
+        if stroker.createStroke(path).contains(local):
+            return "reference"
+        return None
+
+    def hoverMoveEvent(self, event):
+        if self.grab_at(event.pos()):
+            self.setCursor(Qt.OpenHandCursor)
+        elif self.editable:
+            self.setCursor(Qt.IBeamCursor)
+        else:
+            self.unsetCursor()
+        super().hoverMoveEvent(event)
+
+    @property
+    def noun(self):
+        return self.axis
+
+    def drop_targets(self, model, px=1.0):
+        """Every earlier node. Unlike an angle there is no degenerate case:
+        a cartesian offset of nothing at all is still a thing to say."""
+        return list(range(self.segment + 1))
+
+    def retarget_to(self, model, node, px=1.0):
+        frm, shown = position_geometry(model, node, self.segment + 1,
+                                       self.axis, px)
+        self.prepareGeometryChange()
+        self.frm, self.shown = frm, shown
+        self.update()           # the item hangs off the node it constrains,
+        return True             # which a change of reference does not move
+
     def label_rect(self):
         a, b = self._line()
         metrics = QFontMetricsF(self._font())
@@ -1021,6 +1118,9 @@ class PositionItem(AnnotationItem):
         stroker = QPainterPathStroker()
         stroker.setWidth(10.0)
         path.addPath(stroker.createStroke(line))
+        witness = self.reference_path()
+        if witness is not None:
+            path.addPath(stroker.createStroke(witness))
         return path
 
     def paint(self, painter, option, widget=None):
@@ -1030,19 +1130,10 @@ class PositionItem(AnnotationItem):
         painter.setPen(pen)
         painter.setBrush(Qt.NoBrush)
 
-        # Witness lines, from each node out to the baseline. They start clear
-        # of the node rather than on it, the way the length ticks do, so that
-        # a badge or an arrowhead at the node is not drawn through.
-        ends = self._line()
-        for node, end in zip((self.frm, QPointF(0.0, 0.0)), ends):
-            dx, dy = end.x() - node.x(), end.y() - node.y()
-            n = math.hypot(dx, dy)
-            if n < TICK_GAP_PX + TICK_OVER_PX:
-                continue
-            ux, uy = dx / n, dy / n
-            painter.drawLine(
-                QPointF(node.x() + ux * TICK_GAP_PX, node.y() + uy * TICK_GAP_PX),
-                QPointF(end.x() + ux * TICK_OVER_PX, end.y() + uy * TICK_OVER_PX))
+        for which in (0, 1):
+            witness = self._witness(which)
+            if witness is not None:
+                painter.drawLine(*witness)
 
         t0, t1, cut = self._span()
         lo, hi = min(t0, t1), max(t0, t1)
@@ -1082,6 +1173,19 @@ def _profile_box(model, px):
     if x is None:
         return None
     return float(x.min()), float(y.min()), float(x.max()), float(y.max())
+
+
+def position_geometry(model, ref_node, at_node, axis, px=1.0):
+    """The reference end of a cartesian dimension and what it then reads:
+    (frm, shown), the first in item-local PIXELS, the second in model units.
+
+    The item is anchored at the node it CONSTRAINS, which a change of
+    reference leaves exactly where it was -- so this is all that moves.
+    """
+    positions, _ = _node_positions(model)
+    a, b = positions[ref_node], positions[at_node]
+    k = 0 if axis == "x" else 1
+    return (QPointF((a[0] - b[0]) / px, -(a[1] - b[1]) / px), b[k] - a[k])
 
 
 def _outside_reach(items, bounds, px):
@@ -1142,7 +1246,7 @@ def position_items(model, px=1.0, clear_of=()):
             a, b = positions[low.ref_node], positions[low.at_node]
             spans.append((min(a[k], b[k]), max(a[k], b[k])))
         for (i, slot, low), level in zip(entries, _pack_levels(spans)):
-            a, b = positions[low.ref_node], positions[low.at_node]
+            b = positions[low.at_node]
             if axis == "x":
                 edge = high_y if X_SIDE > 0 else low_y
                 step = BASE_GAP_PX + (above if X_SIDE > 0 else below)
@@ -1155,9 +1259,11 @@ def position_items(model, px=1.0, clear_of=()):
                         + Y_SIDE * (step + level * BASE_STEP_PX))
             constraint = model.segments[i].constraints[slot]
             stored = None if callable(constraint.value) else float(constraint.value)
-            item = PositionItem(axis,
-                                QPointF((a[0] - b[0]) / px, -(a[1] - b[1]) / px),
-                                base, b[k] - a[k], i, slot, stored)
+            frm, shown = position_geometry(model, low.ref_node, low.at_node,
+                                           axis, px)
+            item = PositionItem(axis, frm, base, shown, i, slot, stored)
             item.setPos(*b)
+            # kept so a drag of the witness line knows where it started
+            item.ref_node = low.ref_node
             out.append((i, item))
     return out
