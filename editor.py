@@ -35,6 +35,7 @@ from PySide6.QtWidgets import (QApplication, QGraphicsEllipseItem,
                                QCheckBox, QFrame, QTableWidget,
                                QTableWidgetItem, QVBoxLayout, QWidget)
 
+import crashlog
 from constraints import PREV, START, Constraint, Segment
 from dimensions import (AngleItem, AnnotationItem, ContinuityItem,
                         PositionItem, annotation_items, span_geometry)
@@ -1122,6 +1123,9 @@ def load_demo(model):
 
 
 def main(argv):
+    # before anything else: frozen and windowed there is no stderr, so an
+    # unhandled exception would close the window without a word
+    crashlog.install()
     app = QApplication(argv)
     win = EditorWindow()
     if "--empty" not in argv:

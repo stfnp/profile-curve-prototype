@@ -1,0 +1,99 @@
+# Profile editor
+
+A prototype for designing bow limb profiles as a chain of constrained
+segments. A profile is a sequence of **line**, **arc** and **spiral**
+segments; each carries exactly as many constraints as it has degrees of
+freedom (1, 2 and 3 respectively), and the solver marches along the chain
+working out the shape that satisfies them.
+
+Constraints are written as `quantity = value [reference]`, where the
+reference is the start of the profile, the previous node, or a named earlier
+segment. The editor draws every constraint on the canvas the way a technical
+drawing would, and most of them can be dragged.
+
+| file | what it holds |
+| --- | --- |
+| `profile.py` | the solver: one segment at a time, in (L, dtheta, A) |
+| `constraints.py` | the declarative layer, and `measure()` |
+| `shaping.py` | the inverse: moving a point on the curve by changing values |
+| `model.py` | the document — edits, transactional commits, undo/redo |
+| `dimensions.py` | the drawing-style annotations on the canvas |
+| `inspector.py` | the per-segment constraint form |
+| `editor.py` | the Qt shell, and the entry point |
+| `crashlog.py` | turns a crash into a file a tester can send back |
+
+## Running it
+
+Needs Python 3 with **numpy**, **scipy** and **PySide6**:
+
+```
+pip install PySide6-Essentials numpy scipy
+python editor.py
+```
+
+It opens with a demo profile so there is something to look at. Two flags:
+`--empty` starts with nothing, and `--shot out.png` renders once and exits,
+which is handy for screenshots.
+
+Install `PySide6-Essentials` rather than the full `PySide6`: the editor only
+uses QtCore, QtGui and QtWidgets, and the full package adds Qt WebEngine —
+over 200 MB that never gets loaded.
+
+## Building a Windows bundle
+
+For handing to someone who does not have Python. Build in a **clean virtual
+environment**, not in a working one: PyInstaller ships whatever it can reach,
+so anything installed for something else ends up in the bundle.
+
+```
+python -m venv .venv
+.venv\Scripts\python.exe -m pip install PySide6-Essentials numpy scipy pyinstaller
+.venv\Scripts\pyinstaller.exe --noconfirm --clean ProfileEditor.spec
+```
+
+The result is `dist/ProfileEditor/` — an executable with one `_internal`
+folder beside it. Zip the whole folder; that is what a tester unpacks and
+runs. Roughly 200 MB unpacked, 80 MB zipped, and it opens in about three
+seconds. Most of the weight is scipy and Qt.
+
+`ProfileEditor.spec` is the build description, and the comments in it explain
+the choices — one folder rather than one file, no UPX, and the short list of
+excluded modules.
+
+### Why a folder and not a single .exe
+
+PyInstaller can pack the whole thing into one file instead, which is a nicer
+thing to send — one attachment, nothing to unpack. It was tried and dropped.
+Same code, both launching and rendering a profile, three runs each:
+
+| | folder | single file |
+| --- | --- | --- |
+| startup | 2.7 – 3.5 s | 8.3 – 13.3 s |
+| to send | 80 MB zipped | 79 MB as-is |
+
+The difference is structural rather than fixable: a one-file build is an
+archive with a launcher on the front, so every run unpacks all 200 MB into a
+temporary directory before the editor can begin. The folder did that once, on
+disk, for good. The one-file runs also got steadily slower as the unpacking
+piled up, and a one-file build that is killed rather than closed leaves its
+unpacked directory behind in `%TEMP%`.
+
+It is also the shape antivirus scanners like least: a small executable that
+writes a pile of DLLs into `%TEMP%` and runs them is what a dropper does too.
+
+### Before giving it to anyone
+
+- **It is not signed.** Windows SmartScreen will warn about an unrecognised
+  application, and PyInstaller's launcher is a known antivirus false
+  positive. Signing it is the fix; nothing else really is.
+- **Crashes leave a file.** An unhandled exception writes
+  `ProfileEditor-crash.txt` next to the executable and tells the user so.
+  That file is what to ask for when something goes wrong. It lands beside
+  the real executable in both builds, not inside the single-file build's
+  temporary unpack directory. If that folder cannot be written to, it falls
+  back to the temp directory and says which it used.
+- **A fault during use does not close the editor.** It reports and carries
+  on, so a solver corner that throws does not cost the tester their work.
+  After a few reports the dialog stops appearing and it just keeps writing
+  to the file, so a fault on every repaint cannot bury them in message
+  boxes.
