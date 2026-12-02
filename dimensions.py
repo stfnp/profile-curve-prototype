@@ -486,7 +486,7 @@ def radius_items(model, px=1.0):
     return out
 
 
-def _offset_side(model):
+def offset_side(model):
     """Which side of the curve ALL length dimensions run on.
 
     One side for the whole profile, not one per segment. Offsetting everything
@@ -593,7 +593,7 @@ def length_items(model, px=1.0):
         plans = plan(model.start, model.segments)
     except Exception:
         return []
-    side = _offset_side(model)
+    side = offset_side(model)
     points, cumulative = _node_positions(model)
 
     found = []

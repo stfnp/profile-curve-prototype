@@ -28,7 +28,8 @@ from PySide6.QtCore import QModelIndex, QPointF, QRectF, Qt, QTimer
 from PySide6.QtGui import (QBrush, QColor, QFont, QImage, QKeySequence,
                            QPainter, QPainterPath, QPainterPathStroker,
                            QPen, QShortcut)
-from PySide6.QtWidgets import (QApplication, QGraphicsEllipseItem,
+from PySide6.QtWidgets import (QApplication, QGraphicsEllipseItem, QGraphicsItem,
+                               QMenu,
                                QGraphicsPathItem, QGraphicsScene, QGraphicsView,
                                QHBoxLayout, QHeaderView, QLabel, QLineEdit,
                                QMainWindow, QPushButton, QSplitter,
@@ -61,6 +62,7 @@ TARGET_PX = 7.0           # ... and while it is a drop target for a reference
 TARGET = QColor("#2f7fd4")
 SNAP_PX = 26.0            # how close a drop has to be to settle on a node
 DRAG_SLOP_PX = 4.0        # a press that moves less than this is a click
+PLUS_AHEAD_PX = 26.0      # how far past the tip the "+" sits, along the tangent
 BAND_PX = 3.0             # miss by more than this and the drag says so
 GRAB_ENDS = 0.2           # a segment is grabbed no nearer its start than this
 OFF_CURVE_PX = 110.0      # further than this from the profile abandons the drag
@@ -133,6 +135,56 @@ class NodeItem(QGraphicsEllipseItem):
         return path
 
 
+class AddItem(QGraphicsItem):
+    """The "+" that puts a new segment where the next one would go.
+
+    It stays at the end of the profile, along the tangent, where the curve
+    would carry on and nothing else is: one glyph, always in open space,
+    meaning the one thing it looks like it means.
+
+    It used to follow the insertion point, stepping aside at an inner node.
+    That put it among the measurements, where it had nowhere clean to stand
+    and kept colliding with their lines. Inserting somewhere particular is a
+    rarer and more deliberate act than extending, so it moved to the context
+    menu, which costs nothing until it is asked for.
+    """
+
+    R = 8.0                   # the drawn circle
+    GRAB = 11.0               # ... and how far out it answers the mouse
+
+    def __init__(self):
+        super().__init__()
+        self.offset = QPointF(0.0, 0.0)     # from the node, in PIXELS
+        self.setFlag(QGraphicsItem.ItemIgnoresTransformations, True)
+        self.setZValue(7)                   # above every measurement
+        self.setAcceptHoverEvents(True)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setToolTip("Add a segment at the end")
+
+    def boundingRect(self):
+        reach = self.GRAB + 2
+        return QRectF(self.offset.x() - reach, self.offset.y() - reach,
+                      2 * reach, 2 * reach)
+
+    def shape(self):
+        path = QPainterPath()
+        path.addEllipse(self.offset, self.GRAB, self.GRAB)
+        return path
+
+    def paint(self, painter, option, widget=None):
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        pen = QPen(SEGMENT)
+        pen.setWidthF(1.4)
+        painter.setPen(pen)
+        painter.setBrush(QBrush(BG))
+        painter.drawEllipse(self.offset, self.R, self.R)
+        arm = self.R * 0.5
+        painter.drawLine(QPointF(self.offset.x() - arm, self.offset.y()),
+                         QPointF(self.offset.x() + arm, self.offset.y()))
+        painter.drawLine(QPointF(self.offset.x(), self.offset.y() - arm),
+                         QPointF(self.offset.x(), self.offset.y() + arm))
+
+
 class FilterBar(QFrame):
     """The "Show ..." switches, sitting over the top-left of the canvas.
 
@@ -191,7 +243,7 @@ class ProfileView(QGraphicsView):
     """A QGraphicsView in model coordinates: x right, y up, uniform scale."""
 
     def __init__(self, scene, on_cursor=None, on_pick=None, on_scale=None,
-                 on_edit=None, on_handle=None):
+                 on_edit=None, on_handle=None, on_menu=None):
         super().__init__(scene)
         self._pan = None
         self._on_cursor = on_cursor
@@ -199,6 +251,7 @@ class ProfileView(QGraphicsView):
         self._on_scale = on_scale
         self._on_edit = on_edit
         self._on_handle = on_handle       # (phase, item, view_pos)
+        self._on_menu = on_menu           # (item, global_pos)
         self._dragging = False
         self._armed = None                # (grab, where) pressed, not yet moved
         self._band = None                 # the dashed line out to the cursor
@@ -289,6 +342,8 @@ class ProfileView(QGraphicsView):
         """
         best, fallback = None, None
         for item in self.items(view_pos.toPoint()):
+            if isinstance(item, AddItem):
+                return ("add", item, None)      # a button, not a handle
             if isinstance(item, AnnotationItem):
                 local = self.item_local(item, view_pos)
                 if local is not None and item.grab_at(local):
@@ -312,7 +367,7 @@ class ProfileView(QGraphicsView):
         to. Annotations sit above the curves, so they win where they overlap.
         """
         for item in self.items(view_pos.toPoint()):
-            if isinstance(item, (SegmentItem, AnnotationItem)):
+            if isinstance(item, (AddItem, SegmentItem, AnnotationItem)):
                 return item
         return None
 
@@ -377,6 +432,13 @@ class ProfileView(QGraphicsView):
                     return
         super().mouseDoubleClickEvent(event)
 
+    def contextMenuEvent(self, event):
+        if self._on_menu is None:
+            super().contextMenuEvent(event)
+            return
+        self._on_menu(self._pick_at(QPointF(event.pos())), event.globalPos())
+        event.accept()
+
     def mouseReleaseEvent(self, event):
         if self._armed is not None and event.button() == Qt.LeftButton:
             where, self._armed = self._armed[1], None
@@ -439,6 +501,7 @@ class EditorWindow(QMainWindow):
                                 on_pick=self._picked,
                                 on_scale=self.rebuild_dimensions,
                                 on_edit=self.edit_dimension,
+                                on_menu=self.show_menu,
                                 on_handle=self.handle_drag)
         # parented to the view, not its viewport: the viewport repaints the
         # scene over anything placed inside it
@@ -453,6 +516,7 @@ class EditorWindow(QMainWindow):
         self._node_drag = None
         self._shape_drag = None
         self.picked_mark = None       # (segment, slot) of the selected mark
+        self.add_item = None
         self._live_refresh = False
 
         split = QSplitter(Qt.Horizontal, self)
@@ -540,8 +604,10 @@ class EditorWindow(QMainWindow):
         return len(self.model.segments) if sel is None else sel + 1
 
     def _add(self):
+        self._insert_at(self.insert_at)
+
+    def _insert_at(self, at):
         was_empty = not self.model.segments
-        at = self.insert_at
         err = self.model.insert(at, self.model.default_segment(at))
         if err:
             self.hint.setText(err)
@@ -562,10 +628,12 @@ class EditorWindow(QMainWindow):
         """
         if self.picked_mark is not None:
             return self._delete_constraint(*self.picked_mark)
-        i = self.selected
-        if i is None:
+        if self.selected is None:
             self.hint.setText("select a segment to delete")
             return
+        self._delete_segment(self.selected)
+
+    def _delete_segment(self, i):
         name = self.model.segments[i].name or f"#{i}"
         message = self.model.delete(i)
         if message:
@@ -587,6 +655,8 @@ class EditorWindow(QMainWindow):
     def handle_drag(self, phase, grab, view_pos):
         if phase == "press":
             kind, what, where = grab
+            if kind == "add":
+                return False        # it arms so a click reaches it on release
             if kind == "node":
                 # the node is the END of the segment before it, and moving it
                 # is that segment reshaped to finish somewhere else
@@ -704,6 +774,55 @@ class EditorWindow(QMainWindow):
             f"{float(self.model.segments[i].constraints[k].value):.4g}"
             for k in sorted(state["slots"]))
         self.hint.setText(names)
+
+    def show_menu(self, item, where):
+        """Right-click: what can be done to whatever is under the cursor.
+
+        The canvas is meant to be where the modelling happens, and a menu is
+        the one affordance that costs nothing until it is asked for. Glyphs on
+        the curve have to stand somewhere, and among the measurements there is
+        nowhere that stays clear.
+        """
+        if isinstance(item, AddItem):
+            return                      # a button has nothing to offer
+        if item is not None:
+            self._picked(item)          # right-click selects, as left does
+        menu = self.build_menu(item)
+        if menu is not None:
+            menu.exec(where)
+
+    def build_menu(self, item):
+        """The menu for whatever was clicked, or None if it offers nothing."""
+        if isinstance(item, AddItem):
+            return None
+        menu = QMenu(self)
+        mark = isinstance(item, AnnotationItem)
+        index = item.segment if mark else getattr(item, "index", None)
+
+        if mark:
+            quantity = self.model.segments[index].constraints[item.slot].quantity
+            act = menu.addAction(f"Delete constraint \u2018{quantity}\u2019")
+            act.triggered.connect(
+                lambda *_, i=index, s=item.slot: self._delete_constraint(i, s))
+            menu.addSeparator()
+
+        if index is None:
+            at = len(self.model.segments)
+            menu.addAction("Add segment at the end").triggered.connect(
+                lambda *_: self._insert_at(at))
+        else:
+            name = self.model.segments[index].name or f"#{index}"
+            menu.addAction(f"Add segment before \u2018{name}\u2019"
+                           ).triggered.connect(
+                lambda *_, at=index: self._insert_at(at))
+            menu.addAction(f"Add segment after \u2018{name}\u2019"
+                           ).triggered.connect(
+                lambda *_, at=index + 1: self._insert_at(at))
+            menu.addSeparator()
+            menu.addAction(f"Delete segment \u2018{name}\u2019"
+                           ).triggered.connect(
+                lambda *_, i=index: self._delete_segment(i))
+        return menu
 
     def _reference_name(self, i, node):
         """How a node reads as a reference, in a sentence."""
@@ -960,7 +1079,11 @@ class EditorWindow(QMainWindow):
         self.hint.setText(message or f"{quantity} set to {value:g}")
 
     def _picked(self, item):
-        """A click on the canvas: a measurement, a segment, or empty space."""
+        """A click on the canvas: the "+", a measurement, a segment, or air."""
+        if isinstance(item, AddItem):
+            self.view.setFocus()
+            self._insert_at(len(self.model.segments))   # it means "at the end"
+            return
         mark = isinstance(item, AnnotationItem)
         self.picked_mark = (item.segment, item.slot) if mark else None
         if item is None:
@@ -1073,6 +1196,10 @@ class EditorWindow(QMainWindow):
             self.scene.addItem(dot)
             self.node_items.append(dot)
 
+        self.add_item = AddItem()
+        self.scene.addItem(self.add_item)
+        self.place_add_button()
+
         self.rebuild_dimensions()
 
     def rebuild_dimensions(self):
@@ -1108,6 +1235,18 @@ class EditorWindow(QMainWindow):
             item.setVisible(self.filters.shows(item.category) or index == sel)
             item.update()
 
+    def place_add_button(self):
+        """Keep the "+" at the end of the profile, pointing the way on."""
+        if self.add_item is None:
+            return
+        # with nothing yet, it waits at the start, where the profile begins
+        state = self.model.solved[-1].end if self.model.solved else self.model.start
+        self.add_item.prepareGeometryChange()
+        self.add_item.offset = QPointF(math.cos(state.theta) * PLUS_AHEAD_PX,
+                                       -math.sin(state.theta) * PLUS_AHEAD_PX)
+        self.add_item.setPos(state.x, state.y)
+        self.add_item.update()
+
     def update_selection(self):
         """Restyle existing items -- cheap, and safe during a click."""
         sel = self.selected
@@ -1125,6 +1264,7 @@ class EditorWindow(QMainWindow):
         self.apply_filter()
         for _, item in self.dim_items:
             item.update()
+        self.place_add_button()
 
     def _cursor(self, x, y, px):
         self.coords.setText(f"x {x:8.2f}   y {y:8.2f}      {1 / px:.2f} px/unit")
