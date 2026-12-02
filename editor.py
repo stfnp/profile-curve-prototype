@@ -305,12 +305,15 @@ class ProfileView(QGraphicsView):
         return fallback
 
     def _pick_at(self, view_pos):
-        """Which segment a click selects. None clears the selection."""
+        """What a click selects: a measurement, a segment, or nothing.
+
+        The item itself rather than an index, because clicking a measurement
+        now selects that measurement and not merely the segment it belongs
+        to. Annotations sit above the curves, so they win where they overlap.
+        """
         for item in self.items(view_pos.toPoint()):
-            if isinstance(item, SegmentItem):
-                return item.index
-            if isinstance(item, AnnotationItem):
-                return item.segment
+            if isinstance(item, (SegmentItem, AnnotationItem)):
+                return item
         return None
 
     def set_band(self, a=None, b=None):
@@ -449,6 +452,7 @@ class EditorWindow(QMainWindow):
         self._ref_drag = None
         self._node_drag = None
         self._shape_drag = None
+        self.picked_mark = None       # (segment, slot) of the selected mark
         self._live_refresh = False
 
         split = QSplitter(Qt.Horizontal, self)
@@ -550,6 +554,14 @@ class EditorWindow(QMainWindow):
             self.view.fit(self._bounds())
 
     def _delete(self):
+        """Delete the selected measurement, or else the selected segment.
+
+        A measurement is the narrower selection of the two, so it goes first:
+        having clicked one, Delete is much more likely to mean "not that
+        constraint" than "not that segment".
+        """
+        if self.picked_mark is not None:
+            return self._delete_constraint(*self.picked_mark)
         i = self.selected
         if i is None:
             self.hint.setText("select a segment to delete")
@@ -882,6 +894,20 @@ class EditorWindow(QMainWindow):
             self.hint.setText(f"{drag['item'].noun} now measured from "
                               f"{self._reference_name(drag['segment'], node)}")
 
+    def _delete_constraint(self, i, slot):
+        quantity = self.model.segments[i].constraints[slot].quantity
+        was = self.model.segments[i].kind
+        message = self.model.remove_constraint(i, slot)
+        if message:
+            self.hint.setText(message)
+            return
+        self.picked_mark = None        # the slots have shuffled under it
+        now = self.model.segments[i].kind
+        article = "an" if now[:1] in "aeiou" else "a"
+        self.hint.setText(f"removed {quantity}"
+                          + (f" -- the {was} is now {article} {now}"
+                             if now != was else ""))
+
     def edit_dimension(self, item):
         """Open a value box on a dimension label."""
         if not item.editable:
@@ -933,12 +959,21 @@ class EditorWindow(QMainWindow):
         message = self.model.set_value(index, slot, value)
         self.hint.setText(message or f"{quantity} set to {value:g}")
 
-    def _picked(self, index):
-        """A click on the canvas: select that segment's row, or clear."""
-        if index is None:
+    def _picked(self, item):
+        """A click on the canvas: a measurement, a segment, or empty space."""
+        mark = isinstance(item, AnnotationItem)
+        self.picked_mark = (item.segment, item.slot) if mark else None
+        if item is None:
             self.table.clearSelection()
         else:
-            self.table.selectRow(index)
+            # a measurement selects its segment too, so the panel shows the
+            # slot the canvas is pointing at
+            self.table.selectRow(item.segment if mark else item.index)
+        self.apply_filter()
+        if mark:
+            quantity = self.model.segments[item.segment].constraints[item.slot]
+            self.hint.setText(f"{quantity.quantity} selected -- Delete removes "
+                              f"it, which makes the segment a plainer type")
         self.view.setFocus()
 
     @property
@@ -1061,13 +1096,17 @@ class EditorWindow(QMainWindow):
         """
         sel = self.selected
         drag = self._shape_drag
+        if self.picked_mark is not None and self.picked_mark[0] != sel:
+            self.picked_mark = None        # the selection moved on
         for index, item in self.dim_items:
             if drag is None:
                 item.selected = index == sel
             else:
                 item.selected = (index == drag["i"]
                                  and item.slot in drag["slots"])
+            item.picked = (index, item.slot) == self.picked_mark
             item.setVisible(self.filters.shows(item.category) or index == sel)
+            item.update()
 
     def update_selection(self):
         """Restyle existing items -- cheap, and safe during a click."""

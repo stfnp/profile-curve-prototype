@@ -63,6 +63,7 @@ BADGE_PX = 16.0           # how far off the curve the continuity badge sits
 BADGE_R = 8.0             # half its hit area
 NORMAL = QColor("#5b6472")
 HIGHLIGHT = QColor("#11418c")
+PICKED = QColor(17, 65, 140, 38)     # the wash behind the one mark that is picked
 FONT_PT = 8
 BADGE_FONT_PT = 12
 
@@ -78,7 +79,8 @@ class AnnotationItem(QGraphicsItem):
         self.segment = segment
         self.slot = slot
         self.editable = editable
-        self.selected = False
+        self.selected = False     # belongs to the selected segment
+        self.picked = False       # IS the selection, and what Delete takes
         self.setFlag(QGraphicsItem.ItemIgnoresTransformations, True)
         self.setAcceptHoverEvents(True)
         self.setZValue(6)
@@ -86,6 +88,22 @@ class AnnotationItem(QGraphicsItem):
     @property
     def color(self):
         return HIGHLIGHT if self.selected else NORMAL
+
+    def draw_picked(self, painter):
+        """A wash over the whole mark when it is the one selected.
+
+        Drawn from shape(), the same outline that decides what the mouse can
+        hit, so every kind of mark gets the same treatment from one place and
+        a new one needs no code here. Colour is already saying which segment a
+        mark belongs to, so being picked says itself a different way.
+        """
+        if not self.picked:
+            return
+        painter.save()
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QBrush(PICKED))
+        painter.drawPath(self.shape())
+        painter.restore()
 
     def grab_at(self, local):
         """Which part of the mark a point in item coordinates can drag.
@@ -235,6 +253,7 @@ class LengthItem(AnnotationItem):
         return path
 
     def paint(self, painter, option, widget=None):
+        self.draw_picked(painter)
         color = self.color
         pen = QPen(color)
         pen.setWidthF(1.1)
@@ -299,6 +318,7 @@ class ContinuityItem(AnnotationItem):
         return path
 
     def paint(self, painter, option, widget=None):
+        self.draw_picked(painter)
         font = QFont()
         font.setPointSize(BADGE_FONT_PT)
         font.setBold(True)
@@ -370,6 +390,7 @@ class RadiusItem(AnnotationItem):
         return path
 
     def paint(self, painter, option, widget=None):
+        self.draw_picked(painter)
         color = self.color
         (ux, uy), tail, box = self.geometry()
         head = QPointF(0.0, 0.0)
@@ -850,6 +871,7 @@ class AngleItem(AnnotationItem):
         return path
 
     def paint(self, painter, option, widget=None):
+        self.draw_picked(painter)
         color = self.color
         radius, reach = self._parts()
         tangent_end, tip = self._ends()
@@ -1150,6 +1172,7 @@ class PositionItem(AnnotationItem):
         return path
 
     def paint(self, painter, option, widget=None):
+        self.draw_picked(painter)
         color = self.color
         pen = QPen(color)
         pen.setWidthF(1.1)
