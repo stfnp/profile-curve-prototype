@@ -36,8 +36,8 @@ from PySide6.QtWidgets import (QApplication, QGraphicsEllipseItem,
                                QTableWidgetItem, QVBoxLayout, QWidget)
 
 from constraints import PREV, START, Constraint, Segment
-from dimensions import (AnnotationItem, ContinuityItem, LengthItem,
-                        annotation_items, span_geometry)
+from dimensions import (AngleItem, AnnotationItem, ContinuityItem, LengthItem,
+                        angle_geometry, annotation_items, span_geometry)
 from inspector import SegmentInspector
 from model import KINDS, ProfileModel, describe
 from profile import evaluate
@@ -57,6 +57,7 @@ NODE_PX = 4.0             # node dot radius, in pixels, at any zoom
 TARGET_PX = 7.0           # ... and while it is a drop target for a reference
 TARGET = QColor("#2f7fd4")
 SNAP_PX = 26.0            # how close a drop has to be to settle on a node
+DRAG_SLOP_PX = 4.0        # a press that moves less than this is a click
 OFF_CURVE_PX = 110.0      # further than this from the profile abandons the drag
 MIN_SPAN = 0.05           # a segment may not be dragged away to nothing
 HIT_PX = 12.0             # how wide a segment is to click on, in pixels
@@ -175,6 +176,7 @@ class ProfileView(QGraphicsView):
         self._on_edit = on_edit
         self._on_handle = on_handle       # (phase, item, view_pos)
         self._dragging = False
+        self._armed = None                # (item, where) pressed, not yet moved
         self.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
         self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
         self.setResizeAnchor(QGraphicsView.AnchorViewCenter)
@@ -238,15 +240,18 @@ class ProfileView(QGraphicsView):
             # scan them all: at a shared node two dimensions overlap, and only
             # one of them has a handle under the cursor
             for item in self.items(event.position().toPoint()):
-                if not isinstance(item, LengthItem):
+                if not isinstance(item, AnnotationItem):
                     continue
                 local = self.item_local(item, event.position())
                 if local is None or not item.grab_at(local):
                     continue
-                if self._on_handle("press", item, event.position()):
-                    self._dragging = True
-                    event.accept()
-                    return
+                # armed, not started: a press that never moves is a CLICK, and
+                # a click still has to select. An angle mark is grabbed by its
+                # whole tangent, which is long and lies over the profile, so
+                # starting here would swallow every click along its length.
+                self._armed = (item, event.position())
+                event.accept()
+                return
         if event.button() == Qt.LeftButton and self._on_pick is not None:
             # topmost SegmentItem under the cursor; node dots sit above the
             # curves, so pick by type rather than taking items()[0]
@@ -273,6 +278,17 @@ class ProfileView(QGraphicsView):
         return transform.map(QPointF(view_pos)) if ok else None
 
     def mouseMoveEvent(self, event):
+        if self._armed is not None:
+            item, where = self._armed
+            if (event.position() - where).manhattanLength() < DRAG_SLOP_PX:
+                event.accept()
+                return
+            self._armed = None
+            if self._on_handle("press", item, where):
+                self._dragging = True
+                self._on_handle("move", None, event.position())
+            event.accept()
+            return
         if self._dragging:
             self._on_handle("move", None, event.position())
             event.accept()
@@ -295,6 +311,12 @@ class ProfileView(QGraphicsView):
         super().mouseDoubleClickEvent(event)
 
     def mouseReleaseEvent(self, event):
+        if self._armed is not None and event.button() == Qt.LeftButton:
+            item, self._armed = self._armed[0], None
+            if self._on_pick is not None:       # it was a click after all
+                self._on_pick(item.segment)
+            event.accept()
+            return
         if self._dragging and event.button() == Qt.LeftButton:
             self._dragging = False
             self._on_handle("release", None, event.position())
@@ -362,6 +384,7 @@ class EditorWindow(QMainWindow):
         self._editor = None
         self._ref_drag = None
         self._len_drag = None
+        self._ang_drag = None
         self._live_refresh = False
 
         split = QSplitter(Qt.Horizontal, self)
@@ -489,19 +512,32 @@ class EditorWindow(QMainWindow):
             if which == "length":
                 return self._len_drag_start(item, view_pos)
             if which == "reference":
+                # one gesture, two meanings: a length measures from a place
+                # anywhere along the curve, an angle only ever from a node
+                if isinstance(item, AngleItem):
+                    return self._ang_drag_start(item)
                 return self._ref_drag_start(item)
             return False
         if self._len_drag is not None:
-            if phase == "move":
-                self._len_drag_move(view_pos)
-            else:
-                self._len_drag_end()
-            return True
-        if phase == "move":
-            self._ref_drag_move(view_pos)
+            move, end = self._len_drag_move, self._len_drag_end
+        elif self._ang_drag is not None:
+            move, end = self._ang_drag_move, self._ang_drag_end
         else:
-            self._ref_drag_end()
+            move, end = self._ref_drag_move, self._ref_drag_end
+        if phase == "move":
+            move(view_pos)
+        else:
+            end()
         return True
+
+    def _reference_name(self, i, node):
+        """How a node reads as a reference, in a sentence."""
+        if node == 0:
+            return "the start"
+        if node == i:
+            return "the previous node"
+        name = self.model.segments[node - 1].name
+        return f"'{name}'" if name else "that node"
 
     # ---- dragging the far end, which changes the length -------------------
 
@@ -673,10 +709,83 @@ class EditorWindow(QMainWindow):
             self.rebuild_dimensions()
             self.hint.setText(message)
         else:
-            where = ("the start" if node == 0 else
-                     "the previous node" if node == drag["segment"] else
-                     f"'{self.model.segments[node - 1].name}'")
-            self.hint.setText(f"now measured from {where}")
+            self.hint.setText("now measured from "
+                              + self._reference_name(drag["segment"], node))
+
+    # ---- dragging an angle's tangent, which changes its reference ---------
+
+    def _ang_drag_start(self, item):
+        """Take hold of the tangent. Every earlier node is a drop target.
+
+        Not quite every one: a node whose tangent is parallel to the one being
+        constrained gives a mark with no vertex and so nothing to draw, and
+        dropping on it would leave a constraint you cannot see. Those are left
+        out until a narrow angle has a drawing of its own.
+        """
+        i, at = item.segment, item.segment + 1
+        valid = [n for n in range(i + 1)
+                 if angle_geometry(self.model, n, at, self.view.px) is not None]
+        if not valid:
+            self.hint.setText("no other node to measure this angle from")
+            return False
+        self._ang_drag = {"item": item, "segment": i, "slot": item.slot,
+                          "at": at, "valid": valid, "origin": item.ref_node,
+                          "candidate": None}
+        for node in valid:
+            dot = self.node_items[node]
+            dot.setRect(-TARGET_PX, -TARGET_PX, 2 * TARGET_PX, 2 * TARGET_PX)
+            dot.setBrush(QBrush(TARGET))
+        self.hint.setText("drop the tangent on a node to measure from it")
+        return True
+
+    def _ang_drag_move(self, view_pos):
+        drag = self._ang_drag
+        if drag is None:
+            return
+        # the cursor is out in open space, not on the curve, so go by plain
+        # distance to each node rather than by projecting onto the profile
+        best, gap = None, None
+        for node in drag["valid"]:
+            at = self.view.mapFromScene(self.node_items[node].pos())
+            away = math.hypot(at.x() - view_pos.x(), at.y() - view_pos.y())
+            if gap is None or away < gap:
+                best, gap = node, away
+        drag["candidate"] = None if gap > OFF_CURVE_PX else best
+
+        # re-referencing keeps the geometry and re-measures the value, so the
+        # preview costs no solve at all -- only the mark is laid out again
+        showing = drag["candidate"] if drag["candidate"] is not None else drag["origin"]
+        shape = angle_geometry(self.model, showing, drag["at"], self.view.px)
+        if shape is not None:
+            drag["item"].retarget(*shape)
+        for node in drag["valid"]:
+            self.node_items[node].setBrush(
+                QBrush(SELECTED if node == drag["candidate"] else TARGET))
+        if drag["candidate"] is None:
+            self.hint.setText("not near a node -- release to leave it as it was")
+        else:
+            self.hint.setText(
+                f"angle would be {drag['item'].turn:.4g}\u00b0 from "
+                f"{self._reference_name(drag['segment'], best)}")
+
+    def _ang_drag_end(self):
+        drag, self._ang_drag = self._ang_drag, None
+        for dot in self.node_items:                     # back to plain dots
+            dot.setRect(-NODE_PX, -NODE_PX, 2 * NODE_PX, 2 * NODE_PX)
+        self.update_selection()
+        node = None if drag is None else drag["candidate"]
+        if node is None or node == drag["origin"]:
+            self.rebuild_dimensions()                   # undo the preview
+            self.hint.setText("reference unchanged")
+            return
+        message = self.model.set_reference_to_node(drag["segment"], drag["slot"],
+                                                   node)
+        if message:
+            self.rebuild_dimensions()
+            self.hint.setText(message)
+        else:
+            self.hint.setText(f"angle now measured from "
+                              f"{self._reference_name(drag['segment'], node)}")
 
     def edit_dimension(self, item):
         """Open a value box on a dimension label."""

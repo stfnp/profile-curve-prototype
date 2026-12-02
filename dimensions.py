@@ -90,6 +90,15 @@ class AnnotationItem(QGraphicsItem):
     def color(self):
         return HIGHLIGHT if self.selected else NORMAL
 
+    def grab_at(self, local):
+        """Which part of the mark a point in item coordinates can drag.
+
+        None for a mark with nothing to grab, which is most of them. The view
+        asks every annotation under the cursor, so a mark that grows a handle
+        later needs no change there.
+        """
+        return None
+
 
 class LengthItem(AnnotationItem):
     """An arc-length dimension: the curve itself, pushed outwards.
@@ -596,6 +605,7 @@ def annotation_items(model, px=1.0):
 ANGLE_R_MIN = 30.0        # never a smaller measuring arc than this
 TAIL_PX = 15.0            # how far the drawn tangent runs on past the arc
 LABEL_GAP_PX = 13.0
+TANGENT_GRAB_PX = 7.0     # how wide the tangent line is to grab, in pixels
 MIN_TURN_DEG = 0.6        # below this the two tangents are parallel
 
 
@@ -625,6 +635,27 @@ def _heading(theta):
 def _along(point, direction, distance):
     return QPointF(point.x() + direction.x() * distance,
                    point.y() + direction.y() * distance)
+
+
+def angle_geometry(model, ref_node, at_node, px=1.0):
+    """What an angle mark between two nodes looks like, or None if it has no
+    shape: the tangents are parallel, so there is no vertex to centre on.
+
+    Returns (anchor, meet, to_at, theta_ref, theta_at) -- the anchor in MODEL
+    units, the two points in item-local PIXELS relative to it.
+    """
+    positions, _ = _node_positions(model)
+    a, b = positions[ref_node], positions[at_node]
+    theta_ref, theta_at = _node_theta(model, ref_node), _node_theta(model, at_node)
+    if abs(math.degrees(theta_at - theta_ref)) < MIN_TURN_DEG:
+        return None
+    meet = _tangent_intersection(a, theta_ref, b, theta_at)
+    if meet is None:
+        return None
+    return (a,
+            QPointF((meet[0] - a[0]) / px, -(meet[1] - a[1]) / px),
+            QPointF((b[0] - a[0]) / px, -(b[1] - a[1]) / px),
+            theta_ref, theta_at)
 
 
 class AngleItem(AnnotationItem):
@@ -662,6 +693,7 @@ class AngleItem(AnnotationItem):
         self.theta_at = theta_at
         self.value = value
         self.turn = math.degrees(theta_at - theta_ref)
+        self.ref_node = None      # filled in by the builder, for dragging
         if self.editable:
             self.setCursor(Qt.IBeamCursor)
 
@@ -701,6 +733,47 @@ class AngleItem(AnnotationItem):
         point = _along(self.meet, bisector, radius + LABEL_GAP_PX + half)
         return QRectF(point.x() - w / 2, point.y() - h / 2, w, h)
 
+    def retarget(self, anchor, meet, to_at, theta_ref, theta_at):
+        """Re-form the mark against another reference node, in place.
+
+        Changing the reference does not move the profile -- the value is
+        re-measured to the same geometry -- so a drag can preview itself
+        without the solver being asked anything.
+        """
+        self.prepareGeometryChange()
+        self.meet, self.to_at = meet, to_at
+        self.theta_ref, self.theta_at = theta_ref, theta_at
+        self.turn = math.degrees(theta_at - theta_ref)
+        self.setPos(*anchor)
+        self.update()
+
+    def tangent_path(self):
+        """The drawn tangent, which is also what you grab to re-reference."""
+        path = QPainterPath(QPointF(0.0, 0.0))
+        path.lineTo(self._ends()[0])
+        return path
+
+    def grab_at(self, local):
+        """The tangent belongs to the reference node, so dragging it is how
+        the reference is changed: take hold of the line and put it on another
+        node. It is a long thin target, but it is the one part of the mark
+        that IS the reference, and a short handle on a line this long would be
+        a worse thing to hunt for."""
+        stroker = QPainterPathStroker()
+        stroker.setWidth(2 * TANGENT_GRAB_PX)
+        if stroker.createStroke(self.tangent_path()).contains(local):
+            return "reference"
+        return None
+
+    def hoverMoveEvent(self, event):
+        if self.grab_at(event.pos()):
+            self.setCursor(Qt.OpenHandCursor)
+        elif self.editable:
+            self.setCursor(Qt.IBeamCursor)
+        else:
+            self.unsetCursor()
+        super().hoverMoveEvent(event)
+
     def _arc_box(self):
         radius, _ = self._parts()
         return QRectF(self.meet.x() - radius, self.meet.y() - radius,
@@ -734,6 +807,7 @@ class AngleItem(AnnotationItem):
         stroker = QPainterPathStroker()
         stroker.setWidth(10.0)
         path.addPath(stroker.createStroke(self._arc_path()))
+        path.addPath(stroker.createStroke(self.tangent_path()))
         return path
 
     def paint(self, painter, option, widget=None):
@@ -775,7 +849,6 @@ def angle_items(model, px=1.0):
         plans = plan(model.start, model.segments)
     except Exception:
         return []
-    positions, _ = _node_positions(model)
     out = []
     for i, lowered in enumerate(plans):
         if i >= len(model.solved):
@@ -783,21 +856,16 @@ def angle_items(model, px=1.0):
         for slot, low in enumerate(lowered):
             if low.quantity != "angle":
                 continue
-            a, b = positions[low.ref_node], positions[low.at_node]
-            theta_ref = _node_theta(model, low.ref_node)
-            theta_at = _node_theta(model, low.at_node)
-            if abs(math.degrees(theta_at - theta_ref)) < MIN_TURN_DEG:
+            shape = angle_geometry(model, low.ref_node, low.at_node, px)
+            if shape is None:
                 continue
-            meet = _tangent_intersection(a, theta_ref, b, theta_at)
-            if meet is None:
-                continue
+            anchor, meet, to_at, theta_ref, theta_at = shape
             constraint = model.segments[i].constraints[slot]
             stored = None if callable(constraint.value) else float(constraint.value)
-            item = AngleItem(
-                QPointF((meet[0] - a[0]) / px, -(meet[1] - a[1]) / px),
-                QPointF((b[0] - a[0]) / px, -(b[1] - a[1]) / px),
-                theta_ref, theta_at, i, slot, stored)
-            item.setPos(*a)
+            item = AngleItem(meet, to_at, theta_ref, theta_at, i, slot, stored)
+            item.setPos(*anchor)
+            # kept so a drag of the tangent knows where it started
+            item.ref_node = low.ref_node
             out.append((i, item))
     return out
 
