@@ -358,13 +358,16 @@ def _solve(seg, st, lin, pos, ref, max_turn_rad):
 
         vals = _scan(st, u_p + ts[:, None] * nvec[None, :], ref, box_lo, box_hi,
                      max_turn_rad)[0 if which == "x" else 1] - target
-        roots = []
-        for i in range(len(ts) - 1):
-            if np.isfinite(vals[i]) and np.isfinite(vals[i + 1]):
-                if vals[i] == 0.0:
-                    roots.append(ts[i])
-                elif vals[i] * vals[i + 1] < 0:
-                    roots.append(brentq(f, ts[i], ts[i + 1], xtol=1e-14, rtol=1e-14))
+        # Which intervals bracket a root, found without walking the scan in
+        # Python: at N_SCAN samples that loop costs more than every curve
+        # evaluation in the scan put together, and this runs on every solve of
+        # every segment constrained by a position.
+        pair = np.isfinite(vals[:-1]) & np.isfinite(vals[1:])
+        exact = np.flatnonzero(pair & (vals[:-1] == 0.0))
+        cross = np.flatnonzero(pair & (vals[:-1] * vals[1:] < 0.0))
+        roots = [float(ts[i]) for i in exact]
+        roots += [brentq(f, ts[i], ts[i + 1], xtol=1e-14, rtol=1e-14)
+                  for i in cross]
         if not roots:
             raise SegmentError(_unreachable(which, target, vals, lin))
         # smallest L, or smallest |dtheta| when L does not vary along the line

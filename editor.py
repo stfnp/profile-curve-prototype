@@ -38,6 +38,7 @@ from PySide6.QtWidgets import (QApplication, QGraphicsEllipseItem,
 from constraints import PREV, START, Constraint, Segment
 from dimensions import (AngleItem, AnnotationItem, ContinuityItem, LengthItem,
                         PositionItem, annotation_items, span_geometry)
+from shaping import grab_point
 from inspector import SegmentInspector
 from model import KINDS, ProfileModel, describe
 from profile import evaluate
@@ -50,6 +51,7 @@ NODE = QColor("#2b3445")
 SELECTED = QColor("#111827")
 
 SEGMENT = QColor("#2f7fd4")          # the profile; selection shows as width alone
+WARN = QColor("#c2410c")             # a drag the geometry will not follow
 
 PX_PER_GRID = 48          # aim for roughly this many pixels between grid lines
 START_SCALE = 8.0         # pixels per model unit on opening
@@ -58,8 +60,9 @@ TARGET_PX = 7.0           # ... and while it is a drop target for a reference
 TARGET = QColor("#2f7fd4")
 SNAP_PX = 26.0            # how close a drop has to be to settle on a node
 DRAG_SLOP_PX = 4.0        # a press that moves less than this is a click
+BAND_PX = 3.0             # miss by more than this and the drag says so
+GRAB_ENDS = 0.2           # a segment is grabbed no nearer its start than this
 OFF_CURVE_PX = 110.0      # further than this from the profile abandons the drag
-MIN_SPAN = 0.05           # a segment may not be dragged away to nothing
 HIT_PX = 12.0             # how wide a segment is to click on, in pixels
 CURVE_PX_PER_SAMPLE = 5.0  # how finely the profile itself is drawn, on screen
 MIN_CURVE_PTS, MAX_CURVE_PTS = 24, 180
@@ -107,6 +110,26 @@ class InlineEdit(QLineEdit):
     def focusOutEvent(self, event):
         super().focusOutEvent(event)
         self._on_cancel()          # clicking away abandons the edit
+
+
+class NodeItem(QGraphicsEllipseItem):
+    """A node dot -- bigger to the mouse than to the eye, so it can be
+    grabbed without having to aim at four pixels."""
+
+    GRAB_PX = 9.0
+
+    def __init__(self, index):
+        super().__init__(-NODE_PX, -NODE_PX, 2 * NODE_PX, 2 * NODE_PX)
+        self.index = index
+        self.setFlag(QGraphicsEllipseItem.ItemIgnoresTransformations, True)
+        self.setPen(QPen(Qt.white, 1.2))
+        self.setZValue(5)
+
+    def shape(self):
+        path = QPainterPath()
+        reach = max(self.GRAB_PX, self.rect().width() / 2)
+        path.addEllipse(QPointF(0.0, 0.0), reach, reach)
+        return path
 
 
 class FilterBar(QFrame):
@@ -176,7 +199,8 @@ class ProfileView(QGraphicsView):
         self._on_edit = on_edit
         self._on_handle = on_handle       # (phase, item, view_pos)
         self._dragging = False
-        self._armed = None                # (item, where) pressed, not yet moved
+        self._armed = None                # (grab, where) pressed, not yet moved
+        self._band = None                 # the dashed line out to the cursor
         self.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
         self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
         self.setResizeAnchor(QGraphicsView.AnchorViewCenter)
@@ -236,37 +260,67 @@ class ProfileView(QGraphicsView):
             self.setCursor(Qt.ClosedHandCursor)
             event.accept()
             return
-        if event.button() == Qt.LeftButton and self._on_handle is not None:
-            # scan them all: at a shared node two dimensions overlap, and only
-            # one of them has a handle under the cursor
-            for item in self.items(event.position().toPoint()):
-                if not isinstance(item, AnnotationItem):
-                    continue
-                local = self.item_local(item, event.position())
-                if local is None or not item.grab_at(local):
-                    continue
+        if event.button() == Qt.LeftButton:
+            grab = (self._grab_at(event.position())
+                    if self._on_handle is not None else None)
+            if grab is not None:
                 # armed, not started: a press that never moves is a CLICK, and
-                # a click still has to select. An angle mark is grabbed by its
-                # whole tangent, which is long and lies over the profile, so
-                # starting here would swallow every click along its length.
-                self._armed = (item, event.position())
+                # a click still has to select. Nearly everything on the canvas
+                # can be taken hold of now, so without this nothing could be
+                # selected by clicking it.
+                self._armed = (grab, event.position())
                 event.accept()
                 return
-        if event.button() == Qt.LeftButton and self._on_pick is not None:
-            # topmost SegmentItem under the cursor; node dots sit above the
-            # curves, so pick by type rather than taking items()[0]
-            index = None
-            for item in self.items(event.position().toPoint()):
-                if isinstance(item, SegmentItem):
-                    index = item.index
-                    break
-                if isinstance(item, AnnotationItem):
-                    index = item.segment
-                    break
-            self._on_pick(index)          # None clears the selection
-            event.accept()
-            return
+            if self._on_pick is not None:
+                self._on_pick(self._pick_at(event.position()))
+                event.accept()
+                return
         super().mousePressEvent(event)
+
+    def _grab_at(self, view_pos):
+        """What a press here takes hold of, in z order.
+
+        A dimension handle first, then a node, then the curve itself -- which
+        is also the order of how specific the gesture is.
+        """
+        for item in self.items(view_pos.toPoint()):
+            if isinstance(item, AnnotationItem):
+                local = self.item_local(item, view_pos)
+                if local is not None and item.grab_at(local):
+                    return ("handle", item, None)
+            elif isinstance(item, NodeItem):
+                return ("node", item.index, None)
+            elif isinstance(item, SegmentItem):
+                return ("shape", item.index, self.mapToScene(view_pos.toPoint()))
+        return None
+
+    def _pick_at(self, view_pos):
+        """Which segment a click selects. None clears the selection."""
+        for item in self.items(view_pos.toPoint()):
+            if isinstance(item, SegmentItem):
+                return item.index
+            if isinstance(item, AnnotationItem):
+                return item.segment
+        return None
+
+    def set_band(self, a=None, b=None):
+        """A dashed line from where a drag got to on to where the cursor is:
+        what the geometry would not do, shown rather than explained."""
+        band = None if a is None or b is None else (QPointF(*a), QPointF(*b))
+        if band != self._band:
+            self._band = band
+            self.viewport().update()
+
+    def drawForeground(self, painter, rect):
+        super().drawForeground(painter, rect)
+        if self._band is None:
+            return
+        pen = QPen(WARN)
+        pen.setCosmetic(True)
+        pen.setWidthF(1.3)
+        pen.setStyle(Qt.DashLine)
+        painter.setPen(pen)
+        painter.drawLine(*self._band)
 
     def item_local(self, item, view_pos):
         """A viewport point in an item's own coordinates.
@@ -279,12 +333,12 @@ class ProfileView(QGraphicsView):
 
     def mouseMoveEvent(self, event):
         if self._armed is not None:
-            item, where = self._armed
+            grab, where = self._armed
             if (event.position() - where).manhattanLength() < DRAG_SLOP_PX:
                 event.accept()
                 return
             self._armed = None
-            if self._on_handle("press", item, where):
+            if self._on_handle("press", grab, where):
                 self._dragging = True
                 self._on_handle("move", None, event.position())
             event.accept()
@@ -312,9 +366,9 @@ class ProfileView(QGraphicsView):
 
     def mouseReleaseEvent(self, event):
         if self._armed is not None and event.button() == Qt.LeftButton:
-            item, self._armed = self._armed[0], None
+            where, self._armed = self._armed[1], None
             if self._on_pick is not None:       # it was a click after all
-                self._on_pick(item.segment)
+                self._on_pick(self._pick_at(where))
             event.accept()
             return
         if self._dragging and event.button() == Qt.LeftButton:
@@ -383,8 +437,8 @@ class EditorWindow(QMainWindow):
         self.dim_items = []
         self._editor = None
         self._ref_drag = None
-        self._len_drag = None
         self._node_drag = None
+        self._shape_drag = None
         self._live_refresh = False
 
         split = QSplitter(Qt.Horizontal, self)
@@ -505,12 +559,18 @@ class EditorWindow(QMainWindow):
 
     # ---- dragging a dimension's reference end -----------------------------
 
-    def handle_drag(self, phase, item, view_pos):
+    def handle_drag(self, phase, grab, view_pos):
         if phase == "press":
+            kind, what, where = grab
+            if kind == "node":
+                # the node is the END of the segment before it, and moving it
+                # is that segment reshaped to finish somewhere else
+                return self._shape_drag_start(what - 1, 1.0)
+            if kind == "shape":
+                return self._shape_drag_start(what, None, where)
+            item = what
             local = self.view.item_local(item, view_pos)
             which = item.grab_at(local) if local is not None else None
-            if which == "length":
-                return self._len_drag_start(item, view_pos)
             if which == "reference":
                 # one gesture, two meanings: a length measures from a place
                 # anywhere ALONG the curve, so it slides; an angle or a
@@ -519,8 +579,8 @@ class EditorWindow(QMainWindow):
                     return self._node_drag_start(item)
                 return self._ref_drag_start(item)
             return False
-        if self._len_drag is not None:
-            move, end = self._len_drag_move, self._len_drag_end
+        if self._shape_drag is not None:
+            move, end = self._shape_drag_move, self._shape_drag_end
         elif self._node_drag is not None:
             move, end = self._node_drag_move, self._node_drag_end
         else:
@@ -531,6 +591,95 @@ class EditorWindow(QMainWindow):
             end()
         return True
 
+    # ---- dragging the curve, which changes the numbers behind it ----------
+
+    def _fraction_at(self, i, point):
+        """How far along segment i a scene point falls, as a fraction."""
+        s = self.model.solved[i]
+        t = np.linspace(0.0, 1.0, 60)
+        x, y, _, _ = evaluate(s.start.x, s.start.y, s.start.theta,
+                              s.k0, s.k1, s.L, t * s.L)
+        near = float(t[int(np.argmin((x - point.x()) ** 2 + (y - point.y()) ** 2))])
+        # never right at the start: that point belongs to everything upstream
+        # and cannot move, so a grab there would be a drag that does nothing
+        return min(1.0, max(GRAB_ENDS, near))
+
+    def _shape_drag_start(self, i, fraction, point=None):
+        if i < 0:
+            self.hint.setText("the profile starts here -- nothing before it "
+                              "to reshape")
+            return False
+        if i >= len(self.model.solved):
+            return False
+        if fraction is None:
+            fraction = self._fraction_at(i, point)
+        drag = self.model.begin_shape(i, fraction)
+        if not drag:
+            self.hint.setText(drag.reason)
+            return False
+        self.table.selectRow(i)        # so its measurements are on show
+        self.model.begin_live()
+        self._live_refresh = True
+        self._shape_drag = {"drag": drag, "i": i, "fraction": fraction,
+                            "slots": set(drag.slots), "moved": False,
+                            "warn": None}
+        self.apply_filter()
+        names = ", ".join(self.model.segments[i].constraints[k].quantity
+                          for k in drag.slots)
+        self.hint.setText(f"dragging changes {names}")
+        return True
+
+    def _shape_drag_move(self, view_pos):
+        state = self._shape_drag
+        if state is None:
+            return
+        i, fraction = state["i"], state["fraction"]
+        cursor = self.view.mapToScene(view_pos.toPoint())
+        reached, missed, message = self.model.live_shape(
+            state["drag"], (cursor.x(), cursor.y()))
+        state["moved"] = True
+
+        # where the grabbed point actually IS now, which is not where the
+        # drag asked for when the chain refused it
+        here = grab_point(self.model.solved[i], fraction)
+        short = math.hypot(here[0] - cursor.x(), here[1] - cursor.y())
+        state["warn"] = i if (message is not None
+                              or short > BAND_PX * self.view.px) else None
+        self.view.set_band(here, (cursor.x(), cursor.y())
+                           if state["warn"] is not None else None)
+        self.update_selection()
+
+        if message is not None:
+            self.hint.setText(message)
+        elif state["warn"] is not None:
+            self.hint.setText(f"{self.model.segments[i].name or f'#{i}'} will "
+                              f"not reach that -- "
+                              f"{len(state['slots'])} value(s) to spend here")
+        else:
+            names = ", ".join(
+                f"{self.model.segments[i].constraints[k].quantity} "
+                f"{float(self.model.segments[i].constraints[k].value):.4g}"
+                for k in sorted(state["slots"]))
+            self.hint.setText(names)
+
+    def _shape_drag_end(self):
+        state, self._shape_drag = self._shape_drag, None
+        self.view.set_band(None, None)
+        self._live_refresh = False
+        if state is None:
+            return
+        self.model.end_live(keep=state["moved"])
+        self.refresh()
+        i = state["i"]
+        if not state["moved"] or i >= len(self.model.segments):
+            self.hint.setText("nothing moved")
+            return
+        names = ", ".join(
+            f"{self.model.segments[i].constraints[k].quantity} = "
+            f"{float(self.model.segments[i].constraints[k].value):.4g}"
+            for k in sorted(state["slots"]))
+        self.hint.setText(names)
+
     def _reference_name(self, i, node):
         """How a node reads as a reference, in a sentence."""
         if node == 0:
@@ -540,74 +689,7 @@ class EditorWindow(QMainWindow):
         name = self.model.segments[node - 1].name
         return f"'{name}'" if name else "that node"
 
-    # ---- dragging the far end, which changes the length -------------------
-
-    def _project(self, view_pos):
-        """(arc length, pixel distance) of the profile point nearest a cursor.
-
-        Past the end of the profile the arc length is carried on along the end
-        tangent. Without that, lengthening the LAST segment is impossible: the
-        nearest point pins to the tip, so the span never grows and the curve
-        never catches up with the cursor. Shortening always worked because
-        there is curve behind the tip to project onto.
-        """
-        xs, ys, ss = self._profile_samples()
-        squared = (xs - view_pos.x()) ** 2 + (ys - view_pos.y()) ** 2
-        nearest = int(np.argmin(squared))
-        where, distance = float(ss[nearest]), math.sqrt(float(squared[nearest]))
-        if nearest == len(xs) - 1 and len(xs) > 1:
-            tx, ty = xs[-1] - xs[-2], ys[-1] - ys[-2]
-            span = math.hypot(tx, ty)
-            if span > 1e-9:
-                ux, uy = tx / span, ty / span
-                dx, dy = view_pos.x() - xs[-1], view_pos.y() - ys[-1]
-                beyond = dx * ux + dy * uy
-                if beyond > 0.0:
-                    where += beyond * self.view.px      # pixels -> model units
-                    distance = abs(dx * -uy + dy * ux)  # only the sideways part
-        return where, distance
-
-    def _len_drag_start(self, item, view_pos):
-        nodes = self._node_arc_lengths()
-        i, slot = item.segment, item.slot
-        reference = item.span[0]
-        self._len_drag = {
-            "segment": i, "slot": slot, "reference": reference,
-            # the span can shrink to the segment's own start node, no further
-            "floor": nodes[i] - reference + MIN_SPAN,
-            "applied": False,
-        }
-        self.model.begin_live()
-        self._live_refresh = True
-        self.hint.setText("drag along the profile to set the length")
-        return True
-
-    def _len_drag_move(self, view_pos):
-        drag = self._len_drag
-        if drag is None:
-            return
-        # projected on the LIVE profile, so the handle keeps up with the curve
-        where, distance = self._project(view_pos)
-        if distance > OFF_CURVE_PX:
-            self.hint.setText("off the profile -- release to leave it as it was")
-            drag["off"] = True
-            return
-        drag["off"] = False
-        span = max(where - drag["reference"], drag["floor"])
-        if self.model.live_value(drag["segment"], drag["slot"], span):
-            drag["applied"] = True
-            self.hint.setText(f"length {span:.4g}")
-        else:
-            self.hint.setText(f"length {span:.4g} does not solve")
-
-    def _len_drag_end(self):
-        drag, self._len_drag = self._len_drag, None
-        keep = bool(drag and drag.get("applied") and not drag.get("off"))
-        self._live_refresh = False            # the last notify brings it all back
-        self.model.end_live(keep)
-        value = self.model.segments[drag["segment"]].constraints[drag["slot"]].value
-        self.hint.setText(f"length set to {float(value):.4g}" if keep
-                          else "length unchanged")
+    # ---- dragging a dimension's reference end -----------------------------
 
     def _profile_samples(self):
         """The whole profile in viewport pixels, with each point's arc length.
@@ -937,13 +1019,9 @@ class EditorWindow(QMainWindow):
 
         nodes = [(self.model.start.x, self.model.start.y)]
         nodes += [(s.end.x, s.end.y) for s in self.model.solved]
-        for nx, ny in nodes:
-            dot = QGraphicsEllipseItem(-NODE_PX, -NODE_PX, 2 * NODE_PX, 2 * NODE_PX)
+        for k, (nx, ny) in enumerate(nodes):
+            dot = NodeItem(k)
             dot.setPos(nx, ny)
-            # constant screen size, and immune to the y flip
-            dot.setFlag(QGraphicsEllipseItem.ItemIgnoresTransformations, True)
-            dot.setPen(QPen(Qt.white, 1.2))
-            dot.setZValue(5)
             self.scene.addItem(dot)
             self.node_items.append(dot)
 
@@ -961,17 +1039,29 @@ class EditorWindow(QMainWindow):
 
     def apply_filter(self):
         """Who gets drawn: everything of a checked kind, plus whatever belongs
-        to the selected segment."""
+        to the selected segment.
+
+        Mid-drag the highlight means something narrower: not "this segment"
+        but "these are the numbers your drag is writing". A segment's other
+        constraints stay drawn and stay plain, which is how you can see that
+        a continuous radius is being held rather than spent.
+        """
         sel = self.selected
+        drag = self._shape_drag
         for index, item in self.dim_items:
-            item.selected = index == sel
+            if drag is None:
+                item.selected = index == sel
+            else:
+                item.selected = (index == drag["i"]
+                                 and item.slot in drag["slots"])
             item.setVisible(self.filters.shows(item.category) or index == sel)
 
     def update_selection(self):
         """Restyle existing items -- cheap, and safe during a click."""
         sel = self.selected
+        warn = self._shape_drag["warn"] if self._shape_drag else None
         for i, item in enumerate(self.seg_items):
-            pen = QPen(SEGMENT)
+            pen = QPen(WARN if i == warn else SEGMENT)
             pen.setCosmetic(True)
             pen.setWidthF(4.5 if i == sel else 2.4)
             pen.setCapStyle(Qt.RoundCap)

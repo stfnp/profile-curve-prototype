@@ -76,6 +76,12 @@ class SegmentInspector(QWidget):
             item = self.grid.takeAt(0)
             w = item.widget()
             if w is not None:
+                # Silence it first. A QLineEdit losing focus counts that as
+                # the user finishing an edit, so a row torn down while it has
+                # focus writes its own stale text back into the model -- and
+                # the text is rounded for display, so it comes back wrong as
+                # well as old.
+                w.blockSignals(True)
                 # unparent at once: deleteLater alone leaves it able to paint
                 # over the rebuilt row until the event loop collects it
                 w.setParent(None)

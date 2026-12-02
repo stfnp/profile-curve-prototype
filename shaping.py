@@ -1,0 +1,275 @@
+#!/usr/bin/env python3
+"""
+shaping.py -- dragging the curve itself, by changing the numbers behind it.
+
+Solving goes constraints -> shape. Dragging goes the other way: the user puts
+a point of the curve somewhere and the constraint VALUES have to follow. There
+is one gesture underneath both of the ones the editor offers -- take hold of
+the curve at a fraction along a segment and move that point to a target. A
+node is that at fraction 1.0, a segment is it at wherever it was grabbed.
+
+What may move is not the segment's degrees of freedom. Those are all spent
+already: an arc has two and carries exactly two constraints. What may move is
+the subset of its constraints whose VALUES a drag is allowed to rewrite --
+anything in "continuous" mode is a relation, not a number, and silently
+turning a G2 joint into a corner is not what dragging a node means. A lambda
+is not ours to rewrite either. So:
+
+    free = slots holding a plain number, in value mode
+
+and that count, 0 to 3, decides what the gesture feels like. With two, the
+point follows the cursor. With one it slides along a one-parameter family,
+which is the constraint structure showing through and worth seeing rather
+than hiding. With none, nothing moves.
+
+The arithmetic is done in the solver's own unknowns, (L, dtheta, A), where
+every constraint except x and y is a linear row -- the same rows solve_segment
+builds. Type and frozen constraints pin some rows; what is left is an affine
+subspace of dimension `free`, and the drag is a tiny least-squares over it.
+Each trial costs one evaluate() and no solving at all, so a drag is as cheap
+as the single commit at the end of it.
+
+Having found a shape, the values that produce it come from measure(), the same
+shape-preserving read used when a reference is dragged from one node to
+another. The user keeps the quantities they chose: dragging the tip of the
+demo rewrites 'length' and 'y', not some pair the solver found convenient.
+"""
+
+import math
+from dataclasses import replace
+
+import numpy as np
+from scipy.optimize import least_squares
+
+from constraints import compile_segments, is_continuous, measure, plan
+from profile import (L_MAX, L_MIN, MAX_TURN_DEG, Solved, State, end_point,
+                     evaluate, max_turn, solve_segment)
+
+# rows are  aL * L + aT * dtheta + aA * A = b
+TYPE_ROWS = {
+    "line": [(0.0, 1.0, 0.0, 0.0), (0.0, 0.0, 1.0, 0.0)],
+    "arc": [(0.0, 0.0, 1.0, 0.0)],
+    "spiral": [],
+}
+RANK_TOL = 1e-9
+FAITHFUL_TOL = 1e-6       # how exactly the numbers have to mean this shape
+
+
+def _row(key, target, theta_in):
+    """One already-fixed constraint as a row, or None if it is not linear.
+
+    x and y are not: they are what the solver searches for rather than solves
+    with. A slot holding one of those can still MOVE in a drag -- it just
+    cannot be one of the ones held still.
+    """
+    if key == "length":
+        return (1.0, 0.0, 0.0, target)
+    if key == "angle":
+        return (0.0, 1.0, 0.0, math.radians(target) - theta_in)
+    if key == "kappa":                      # k1 = target
+        return (-target, 1.0, 1.0, 0.0)
+    if key == "kappa_start":                # k0 = target
+        return (-target, 1.0, -1.0, 0.0)
+    return None
+
+
+def free_slots(segment):
+    """Which of a segment's constraints a drag may rewrite."""
+    return [k for k, c in enumerate(segment.constraints)
+            if not callable(c.value) and not is_continuous(c)]
+
+
+def _unknowns(s):
+    """A solved segment as (L, dtheta, A)."""
+    return np.array([s.L, 0.5 * (s.k0 + s.k1) * s.L, 0.5 * (s.k1 - s.k0) * s.L])
+
+
+def _shape(u):
+    """(L, k0, k1) from the unknowns, or None where there is no curve."""
+    L = float(u[0])
+    if not np.isfinite(u).all() or L <= L_MIN:
+        return None
+    return L, float((u[1] - u[2]) / L), float((u[1] + u[2]) / L)
+
+
+def _valid(u):
+    got = _shape(u)
+    if got is None:
+        return False
+    L, k0, k1 = got
+    return (L <= L_MAX
+            and max_turn(k0, k1, L) <= math.radians(MAX_TURN_DEG) * (1.0 + 1e-9))
+
+
+def _point(st, u, fraction):
+    """Where the grabbed point lands, for a trial set of unknowns."""
+    got = _shape(u)
+    if got is None:
+        return None
+    L, k0, k1 = got
+    x, y, _, _ = evaluate(st.x, st.y, st.theta, k0, k1, L, fraction * L)
+    return float(x[0]), float(y[0])
+
+
+def grab_point(solved, fraction):
+    """Where a solved segment is, a fraction of the way along it."""
+    x, y, _, _ = evaluate(solved.start.x, solved.start.y, solved.start.theta,
+                          solved.k0, solved.k1, solved.L, fraction * solved.L)
+    return float(x[0]), float(y[0])
+
+
+class Drag:
+    """One grab: what can move, and where the cursor can take it.
+
+    Built once when the gesture starts, then asked for a shape on every mouse
+    move. Holding it across the drag is what keeps each move a local step from
+    the last one rather than a fresh search.
+    """
+
+    def __init__(self, start, segments, solved, i, fraction):
+        self.reason = None            # why nothing can move, if so
+        self.slots = []               # the constraint slots this drag writes
+        self.i, self.fraction = i, fraction
+        self.segments, self.start, self.solved = segments, start, solved
+        if not 0 <= i < len(solved):
+            self.reason = "that segment has not been solved"
+            return
+        self.st = solved[i].start
+        self.u0 = _unknowns(solved[i])
+
+        try:
+            lowered = plan(start, segments)[i]
+        except Exception as e:                      # a profile that will not
+            self.reason = str(e)                    # plan cannot be dragged
+            return
+
+        free = free_slots(segments[i])
+        if not free:
+            self.reason = ("every constraint here is continuous or computed, "
+                           "so there is no number for a drag to change")
+            return
+
+        # Two numbers is what a point in the plane asks for. A spiral with
+        # three to spare has a whole family of answers, so hold the earliest
+        # one still -- for the usual radius_start, radius_end, length that
+        # keeps the curvature it starts with and spends the other two.
+        rows = list(TYPE_ROWS[segments[i].kind])
+        held = [k for k in range(len(segments[i].constraints)) if k not in free]
+        movable = list(free)
+        while len(movable) > 2:
+            held.append(movable.pop(0))
+
+        for k in held:
+            low = lowered[k]
+            row = _row(low.key, float(low.fn(solved)), self.st.theta)
+            if row is None:
+                self.reason = (f"'{low.quantity}' cannot be held still while "
+                               "the rest of this segment moves")
+                return
+            rows.append(row)
+
+        matrix = np.array([r[:3] for r in rows], dtype=float)
+        if matrix.shape[0] + len(movable) != 3:
+            self.reason = "this segment does not add up to three unknowns"
+            return
+        # u0 already satisfies every one of those rows -- it IS the current
+        # solution -- so the only thing left to find is the null space
+        _, sv, vt = np.linalg.svd(matrix)
+        rank = int(np.sum(sv > RANK_TOL * max(1.0, sv[0])))
+        self.basis = vt[rank:].T
+        if self.basis.shape[1] != len(movable):
+            self.reason = "this segment's constraints repeat each other"
+            return
+        self.slots = movable
+
+    def __bool__(self):
+        return self.reason is None
+
+    def at(self, target):
+        """Aim the grabbed point at target.
+
+        Returns (values, reached, missed, segment): the new value for each
+        slot, where the point actually ended up, how far short of the cursor
+        that was, and segment i as the SOLVER reads those values back -- which
+        is the expensive thing to work out and would otherwise be worked out
+        twice, once here and once by whoever commits the result.
+        """
+        if self.reason is not None:
+            return None, None, None, None
+        tx, ty = target
+
+        def residual(t):
+            got = _point(self.st, self.u0 + self.basis @ t, self.fraction)
+            if got is None:
+                return np.array([1e6, 1e6])
+            return np.array([got[0] - tx, got[1] - ty])
+
+        t = np.zeros(self.basis.shape[1])
+        fit = least_squares(residual, t, method="lm", xtol=1e-10, ftol=1e-10)
+        t = np.asarray(fit.x, dtype=float)
+
+        # Walk back towards where it was until the shape is one the solver
+        # would accept AND one the numbers still describe. t = 0 is the
+        # current geometry, which is both, so this always lands somewhere.
+        values, segment = None, None
+        for _ in range(40):
+            u = self.u0 + self.basis @ t
+            if _valid(u):
+                values = self._values(u)
+                segment = self._readback(values, u)
+                if segment is not None:
+                    break
+            t = t * 0.5
+        else:
+            t = np.zeros_like(t)
+            values = self._values(self.u0)
+            segment = self._readback(values, self.u0)
+
+        u = self.u0 + self.basis @ t
+        reached = _point(self.st, u, self.fraction)
+        missed = math.hypot(reached[0] - tx, reached[1] - ty)
+        return values, reached, missed, segment
+
+    def _readback(self, values, u):
+        """Segment i as the solver reads these numbers back, or None if that
+        is not the shape they were meant to describe.
+
+        It need not be. A pair like (length, y) can be satisfied by two
+        different arcs, and nothing promises the solver returns to the one the
+        drag had in mind -- cross the fold between them and the segment would
+        snap to the other. So the shape is checked against its own numbers,
+        and a drag that would cross stops at the fold instead of jumping over
+        it. The solve is kept rather than thrown away: it is the same one the
+        commit needs.
+        """
+        cons = list(self.segments[self.i].constraints)
+        for slot, value in values.items():
+            cons[slot] = replace(cons[slot], value=float(value))
+        candidate = list(self.segments)
+        candidate[self.i] = replace(candidate[self.i], constraints=cons)
+        try:
+            compiled = compile_segments(self.start, candidate)
+            got = solve_segment(compiled[self.i], self.st, self.solved[:self.i],
+                                math.radians(MAX_TURN_DEG))
+        except Exception:
+            return None
+        want = _point(self.st, u, self.fraction)
+        here = grab_point(got, self.fraction)
+        gap = math.dist(here, want)
+        return got if gap <= FAITHFUL_TOL * max(1.0, abs(u[0])) else None
+
+    def _values(self, u):
+        """The numbers that produce this shape, in the quantities the slots
+        actually hold -- not in whatever the solver found convenient."""
+        L, k0, k1 = _shape(u)
+        ex, ey, eth = end_point(self.st, k0, k1, L)
+        candidate = Solved(self.segments[self.i], self.st,
+                           State(ex, ey, eth, k1), L, k0, k1, "drag",
+                           k0 - self.st.kappa)
+        history = list(self.solved[:self.i]) + [candidate]
+        values = {}
+        for slot in self.slots:
+            constraint = self.segments[self.i].constraints[slot]
+            values[slot] = measure(constraint.quantity, constraint.reference,
+                                   self.i, self.segments, self.start, history)
+        return values

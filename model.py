@@ -21,9 +21,13 @@ model allows.
 
 from dataclasses import replace
 
+import numpy as np
+
 from constraints import (ALLOWED, CONTINUABLE, DOF, PREV, RADIUS_QUANTITIES,
-                         START, Constraint, Segment, State, is_continuous,
-                         measure, solve_profile, to_radius)
+                         START, Constraint, Segment, State, compile_segments,
+                         is_continuous, measure, solve_profile, to_radius)
+from profile import MAX_TURN_DEG, SegmentError, solve_segment
+from shaping import Drag
 
 KINDS = ("line", "arc", "spiral")
 
@@ -304,6 +308,65 @@ class ProfileModel:
         self.segments, self.solved, self.error = candidate, solved, None
         self._notify()
         return True
+
+    def begin_shape(self, i, fraction):
+        """Take hold of segment i, a fraction of the way along it.
+
+        The grab is built once and kept for the whole gesture. Nothing
+        upstream of the segment can move while it runs, so the hold stays
+        valid -- and starting every move from the ORIGINAL shape rather than
+        from the last one makes the drag path-independent: go out and come
+        back and the profile is exactly where it began.
+        """
+        return Drag(self.start, self.segments, self.solved, i, fraction)
+
+    def live_shape(self, drag, target):
+        """Try a drag position. Adopts it if the whole profile still solves.
+
+        Returns (reached, missed, message): where the grabbed point got to,
+        how far short of the cursor that was, and why it was refused if it
+        was. Like live_value it records nothing -- the history gets one entry
+        when the drag ends.
+        """
+        if self._live is None:
+            return None, None, "not dragging"
+        if not drag:
+            return None, None, drag.reason
+        values, reached, missed, segment = drag.at(target)
+        if segment is None:
+            return reached, missed, "this segment will not take that shape"
+        cons = list(self.segments[drag.i].constraints)
+        for slot, value in values.items():
+            cons[slot] = replace(cons[slot], value=float(value))
+        candidate = self._with_constraints(drag.i, cons)
+        # Nothing upstream of the dragged segment can have moved, and the
+        # segment itself has already been solved from these very numbers to
+        # check they mean what the drag meant. So only what comes after it is
+        # left to work out -- which matters, because a segment constrained by
+        # a position costs a search, and a drag runs this on every mouse move.
+        solved, error = self._solve_after(candidate, drag.i, segment)
+        if error is not None:
+            i, msg = error
+            where = candidate[i].name or f"#{i}"
+            return reached, missed, f"would break '{where}' -- {msg}"
+        self.segments, self.solved, self.error = candidate, solved, None
+        self._notify()
+        return reached, missed, None
+
+    def _solve_after(self, candidate, i, segment):
+        """Solve from segment i + 1 on, with segment i already in hand."""
+        compiled = compile_segments(self.start, candidate)
+        solved = list(self.solved[:i]) + [segment]
+        state = segment.end
+        for j in range(i + 1, len(candidate)):
+            try:
+                state_j = solve_segment(compiled[j], state, solved,
+                                        np.radians(MAX_TURN_DEG))
+            except SegmentError as e:
+                return None, (j, str(e))
+            solved.append(state_j)
+            state = state_j.end
+        return solved, None
 
     def end_live(self, keep):
         """Finish the run: one undo entry if kept, otherwise put it all back."""

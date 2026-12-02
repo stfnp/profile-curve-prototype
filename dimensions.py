@@ -170,21 +170,19 @@ class LengthItem(AnnotationItem):
 
     def handle_rect(self):
         """The grab handle at the REFERENCE end -- drag it to measure from
-        somewhere else."""
+        somewhere else.
+
+        There is no handle at the far end any more. Changing the number is
+        done on the curve now, by dragging the node or the segment itself,
+        which says what it does without having to know which end of which
+        dimension line means what.
+        """
         p = self._inset_point(False)
         return QRectF(p.x() - HANDLE_R, p.y() - HANDLE_R, 2 * HANDLE_R, 2 * HANDLE_R)
 
-    def end_handle_rect(self):
-        """The grab handle at the far end -- drag it to change the length."""
-        p = self._inset_point(True)
-        return QRectF(p.x() - HANDLE_R, p.y() - HANDLE_R, 2 * HANDLE_R, 2 * HANDLE_R)
-
     def grab_at(self, local):
-        """Which handle, if either, a point in item coordinates is on."""
         if self.handle_rect().contains(local):
             return "reference"
-        if self.editable and self.end_handle_rect().contains(local):
-            return "length"
         return None
 
     def hoverMoveEvent(self, event):
@@ -215,7 +213,6 @@ class LengthItem(AnnotationItem):
         stroker.setWidth(10.0)
         path.addPath(stroker.createStroke(line))
         path.addEllipse(self.handle_rect().adjusted(-2, -2, 2, 2))
-        path.addEllipse(self.end_handle_rect().adjusted(-2, -2, 2, 2))
         return path
 
     def paint(self, painter, option, widget=None):
