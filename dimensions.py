@@ -59,10 +59,6 @@ LEVEL_STEP_PX = 22.0      # how much further out each stacked span sits
 TICK_GAP_PX = 8.0         # the usual small gap between feature and witness line
 TICK_OVER_PX = 4.0        # and reach this far past the dimension line
 LINE_GRAB_PX = 7.0        # how wide a draggable line is to grab, in pixels
-HANDLE_R = 5.0            # the grab handles at a dimension's two ends
-HANDLE_INSET = 11.0       # ... set this far into the span, so the end handle of
-                          # one span and the reference handle of the next do not
-                          # land on the same point at a shared node
 BADGE_PX = 16.0           # how far off the curve the continuity badge sits
 BADGE_R = 8.0             # half its hit area
 NORMAL = QColor("#5b6472")
@@ -99,6 +95,17 @@ class AnnotationItem(QGraphicsItem):
         later needs no change there.
         """
         return None
+
+    def grab_reach(self):
+        """How long this mark's grab target is, in pixels.
+
+        Two marks that measure from the same node draw their helper lines
+        from the same place in the same direction, so near that node they
+        overlap and a point can belong to both. The shorter one wins: it is
+        the more specific target, since the longer one has plenty of length
+        further out where nothing else is.
+        """
+        return math.inf
 
     @property
     def noun(self):
@@ -155,35 +162,47 @@ class LengthItem(AnnotationItem):
         w, h = metrics.horizontalAdvance(self.label), metrics.height()
         return QRectF(centre.x() - w / 2 - 3, centre.y() - h / 2, w + 6, h)
 
-    def _inset_point(self, from_end):
-        """A point HANDLE_INSET pixels along the line from one of its ends,
-        never past the middle."""
-        pts = list(reversed(self.points)) if from_end else self.points
-        limit = max(1, len(pts) // 2)
-        walked, previous = 0.0, pts[0]
-        for point in pts[1:limit + 1]:
-            walked += math.hypot(point.x() - previous.x(), point.y() - previous.y())
-            previous = point
-            if walked >= HANDLE_INSET:
-                break
-        return previous
+    def _witness(self, which):
+        """One witness tick, from the curve out to the dimension line.
 
-    def handle_rect(self):
-        """The grab handle at the REFERENCE end -- drag it to measure from
-        somewhere else.
-
-        There is no handle at the far end any more. Changing the number is
-        done on the curve now, by dragging the node or the segment itself,
-        which says what it does without having to know which end of which
-        dimension line means what.
+        which is 0 for the reference end, 1 for the far one. They start a good
+        way out rather than at the curve: a continuity badge sits just outside
+        the node, and a tick drawn from the curve would go straight through it.
         """
-        p = self._inset_point(False)
-        return QRectF(p.x() - HANDLE_R, p.y() - HANDLE_R, 2 * HANDLE_R, 2 * HANDLE_R)
+        curve = self.ends[which]
+        out = self.points[0 if which == 0 else -1]
+        dx, dy = out.x() - curve.x(), out.y() - curve.y()
+        reach = math.hypot(dx, dy) or 1.0
+        ux, uy = dx / reach, dy / reach
+        return (QPointF(curve.x() + ux * TICK_GAP_PX, curve.y() + uy * TICK_GAP_PX),
+                QPointF(out.x() + ux * TICK_OVER_PX, out.y() + uy * TICK_OVER_PX))
+
+    def reference_path(self):
+        """The witness tick at the reference end -- what you grab to measure
+        from somewhere else."""
+        a, b = self._witness(0)
+        path = QPainterPath(a)
+        path.lineTo(b)
+        return path
 
     def grab_at(self, local):
-        if self.handle_rect().contains(local):
+        """That tick is the reference: it is drawn from the node being
+        measured FROM, so dragging it to another node says what it looks like
+        it says -- the same grab as an angle's tangent and a cartesian
+        dimension's witness line. The tick at the far end belongs to the end
+        of the segment, which is not something a reference drag may move.
+
+        There is no handle on the dimension line itself any more. Changing the
+        NUMBER is done on the curve now, by dragging the node or the segment.
+        """
+        stroker = QPainterPathStroker()
+        stroker.setWidth(2 * LINE_GRAB_PX)
+        if stroker.createStroke(self.reference_path()).contains(local):
             return "reference"
         return None
+
+    def grab_reach(self):
+        return _path_length(self.reference_path())
 
     def hoverMoveEvent(self, event):
         if self.grab_at(event.pos()):
@@ -212,7 +231,7 @@ class LengthItem(AnnotationItem):
         stroker = QPainterPathStroker()
         stroker.setWidth(10.0)
         path.addPath(stroker.createStroke(line))
-        path.addEllipse(self.handle_rect().adjusted(-2, -2, 2, 2))
+        path.addPath(stroker.createStroke(self.reference_path()))
         return path
 
     def paint(self, painter, option, widget=None):
@@ -222,16 +241,8 @@ class LengthItem(AnnotationItem):
         painter.setPen(pen)
         painter.setBrush(Qt.NoBrush)
 
-        # Witness ticks. They start a good way out rather than at the curve:
-        # a continuity badge sits just outside the node, and an extension line
-        # drawn from the curve would go straight through it.
-        for curve, out in zip(self.ends, (self.points[0], self.points[-1])):
-            dx, dy = out.x() - curve.x(), out.y() - curve.y()
-            n = math.hypot(dx, dy) or 1.0
-            ux, uy = dx / n, dy / n
-            painter.drawLine(
-                QPointF(curve.x() + ux * TICK_GAP_PX, curve.y() + uy * TICK_GAP_PX),
-                QPointF(out.x() + ux * TICK_OVER_PX, out.y() + uy * TICK_OVER_PX))
+        for which in (0, 1):
+            painter.drawLine(*self._witness(which))
 
         # The label interrupts the dimension line, the way a drawing breaks it
         # for the text -- rather than hiding the line behind a filled box.
@@ -790,6 +801,9 @@ class AngleItem(AnnotationItem):
             return "reference"
         return None
 
+    def grab_reach(self):
+        return _path_length(self.tangent_path())
+
     def hoverMoveEvent(self, event):
         if self.grab_at(event.pos()):
             self.setCursor(Qt.OpenHandCursor)
@@ -904,6 +918,17 @@ BASE_STEP_PX = 20.0       # ... and how much further out each stacked one goes
 X_SIDE = +1               # x baselines over the profile (+1) or under it (-1)
 Y_SIDE = +1               # y baselines to its right (+1) or to its left (-1)
 STUB_PX = 13.0            # the bit of line the outside heads stand on
+
+
+def _path_length(path):
+    """How long a straight-sided path is, in pixels."""
+    parts = path.toSubpathPolygons()
+    if not parts:
+        return math.inf
+    points = parts[0]
+    return sum(math.hypot(points[k + 1].x() - points[k].x(),
+                          points[k + 1].y() - points[k].y())
+               for k in range(len(points) - 1))
 
 
 def _arrow_head(painter, tip, towards):
@@ -1057,6 +1082,10 @@ class PositionItem(AnnotationItem):
         if stroker.createStroke(path).contains(local):
             return "reference"
         return None
+
+    def grab_reach(self):
+        path = self.reference_path()
+        return math.inf if path is None else _path_length(path)
 
     def hoverMoveEvent(self, event):
         if self.grab_at(event.pos()):

@@ -278,21 +278,30 @@ class ProfileView(QGraphicsView):
         super().mousePressEvent(event)
 
     def _grab_at(self, view_pos):
-        """What a press here takes hold of, in z order.
+        """What a press here takes hold of.
 
-        A dimension handle first, then a node, then the curve itself -- which
-        is also the order of how specific the gesture is.
+        A measurement first, then a node, then the curve itself, which is the
+        order of how specific the gesture is. Among measurements it is the one
+        with the shortest grab target: where two of them overlap -- which they
+        do near a node they both measure from -- the shorter line is the one
+        that has nowhere else to be grabbed.
         """
+        best, fallback = None, None
         for item in self.items(view_pos.toPoint()):
             if isinstance(item, AnnotationItem):
                 local = self.item_local(item, view_pos)
                 if local is not None and item.grab_at(local):
-                    return ("handle", item, None)
-            elif isinstance(item, NodeItem):
-                return ("node", item.index, None)
-            elif isinstance(item, SegmentItem):
-                return ("shape", item.index, self.mapToScene(view_pos.toPoint()))
-        return None
+                    if best is None or item.grab_reach() < best.grab_reach():
+                        best = item
+            elif fallback is None:
+                if isinstance(item, NodeItem):
+                    fallback = ("node", item.index, None)
+                elif isinstance(item, SegmentItem):
+                    fallback = ("shape", item.index,
+                                self.mapToScene(view_pos.toPoint()))
+        if best is not None:
+            return ("handle", best, None)
+        return fallback
 
     def _pick_at(self, view_pos):
         """Which segment a click selects. None clears the selection."""
