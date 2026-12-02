@@ -23,18 +23,25 @@ from dataclasses import replace
 
 import numpy as np
 
-from constraints import (ALLOWED, CONTINUABLE, DOF, PREV, RADIUS_QUANTITIES,
-                         START, Constraint, Segment, State, compile_segments,
-                         is_continuous, measure, solve_profile, to_radius)
+from constraints import (ALLOWED, CONTINUABLE, DOF, KIND_OF_COUNT, PREV,
+                         RADIUS_QUANTITIES, START, Constraint, Segment, State,
+                         compile_segments, is_continuous, measure,
+                         solve_profile, to_radius)
 from profile import MAX_TURN_DEG, SegmentError, solve_segment
 from shaping import Drag
 
-KINDS = ("line", "arc", "spiral")
 
 # When a type change needs extra slots, fill them in this order. The first entry
 # is the degree of freedom the type actually gains -- an arc gains its own
 # curvature over a line, a spiral gains an independent start curvature over an
 # arc -- so measuring that one off the current geometry keeps the shape.
+# A quantity that the new type cannot express, and what it becomes instead.
+# Anything not in here has no sensible reading and is simply dropped.
+REMAP = {
+    ("radius", "spiral"): "radius_start",       # the radius it starts at
+    ("radius_start", "arc"): "radius",          # its one radius throughout
+    ("radius_end", "arc"): "radius",
+}
 PAD_ORDER = {
     "line":   ("length", "x", "y"),
     "arc":    ("radius", "length", "angle", "x", "y"),
@@ -111,27 +118,19 @@ class ProfileModel:
             return to_radius(self.start.kappa)
         return to_radius(self.solved[index - 1].k1)
 
-    def default_segment(self, kind, index=None):
-        """A valid segment that bends as little as the type allows."""
-        if kind not in KINDS:
-            raise ValueError(f"unknown kind {kind!r}")
+    def default_segment(self, index=None):
+        """A new segment: the plainest thing that has a shape at all.
+
+        One constraint, so a line. There is no type to pick -- say more about
+        it afterwards and it becomes an arc, then a spiral.
+        """
         at = len(self.segments) if index is None else index
         # match what is already there, so a new segment is never jarringly
         # smaller or larger than its neighbours
         L = (self.total_length / len(self.solved)) if self.solved else DEFAULT_LENGTH
         L = max(L, 1e-3)
-        if kind == "line":
-            cons = [Constraint("length", L)]
-        elif kind == "arc":
-            # same radius as arriving: G2, and the curvature does not change
-            cons = [Constraint("radius", 0.0, PREV), Constraint("length", L)]
-        else:
-            # start continuous, end at the same radius stated outright --
-            # radius_end is never continuous, so it carries the number
-            cons = [Constraint("radius_start", 0.0, PREV),
-                    Constraint("radius_end", self.incoming_radius(at)),
-                    Constraint("length", L)]
-        return Segment(kind, cons, name=self._unique_name(kind))
+        return Segment([Constraint("length", L)],
+                       name=self._unique_name(KIND_OF_COUNT[1]))
 
     # ---- structural edits -------------------------------------------------
 
@@ -264,29 +263,66 @@ class ProfileModel:
         segments[i] = replace(segments[i], constraints=cons)
         return self._commit(segments, "reference")
 
-    def set_type(self, i, kind):
-        """Change the segment type. Promoting keeps the shape: the constraints
-        that still apply are kept and the new slots are measured off the current
-        geometry. Demoting drops slots, so it does change the shape."""
-        if kind not in KINDS:
-            raise ValueError(f"unknown kind {kind!r}")
+    def add_constraint(self, i):
+        """Say one more thing about a segment, which makes it a richer type.
+
+        A line told a second thing becomes an arc, an arc told a third becomes
+        a spiral. The new slot is measured off the geometry the segment has
+        right now, so saying more about it does not move it.
+        """
         seg = self.segments[i]
-        keep = [c for c in seg.constraints if c.quantity in ALLOWED[kind]][:DOF[kind]]
-        used = {c.quantity for c in keep}
+        if len(seg.constraints) + 1 not in KIND_OF_COUNT:
+            return (f"a segment can carry at most {max(KIND_OF_COUNT)} "
+                    "constraints")
+        return self._retype(i, list(seg.constraints),
+                            KIND_OF_COUNT[len(seg.constraints) + 1], "add")
+
+    def remove_constraint(self, i, slot):
+        """Say one thing less, which makes it a plainer type.
+
+        This one does move the profile: the thing that slot was holding still
+        is now free, and the type that takes its place decides it instead.
+        """
+        seg = self.segments[i]
+        if len(seg.constraints) - 1 not in KIND_OF_COUNT:
+            return (f"a segment needs at least {min(KIND_OF_COUNT)} "
+                    "constraint to have a shape")
+        keep = [c for k, c in enumerate(seg.constraints) if k != slot]
+        return self._retype(i, keep, KIND_OF_COUNT[len(keep)], "remove")
+
+    def _retype(self, i, keep, kind, what):
+        """Fit `keep` to what `kind` can express, then pad it out to the count.
+
+        Quantities are carried across where there is an obvious reading: an
+        arc's radius becomes the radius a spiral starts at, and either of a
+        spiral's radii becomes the one radius an arc has. Only what has no
+        reading at all is dropped -- an angle cannot survive on a line.
+        """
+        seg = self.segments[i]
         was_continuous = any(is_continuous(c) for c in seg.constraints)
+        fitted, used = [], set()
+        for con in keep:
+            quantity = con.quantity
+            if quantity not in ALLOWED[kind]:
+                quantity = REMAP.get((quantity, kind))
+            if quantity is None or quantity in used or len(fitted) >= DOF[kind]:
+                continue
+            fitted.append(con if quantity == con.quantity
+                          else replace(con, quantity=quantity))
+            used.add(quantity)
         for q in PAD_ORDER[kind]:
-            if len(keep) >= DOF[kind]:
+            if len(fitted) >= DOF[kind]:
                 break
             if q in ALLOWED[kind] and q not in used:
                 if q in CONTINUABLE and was_continuous:
-                    keep.append(Constraint(q, 0.0, PREV))   # keep the intent
+                    fitted.append(Constraint(q, 0.0, PREV))   # keep the intent
                 else:
-                    keep.append(Constraint(
+                    fitted.append(Constraint(
                         q, measure(q, None, i, self.segments, self.start,
                                    self.solved)))
                 used.add(q)
         return self._commit(
-            self._with_segment(i, replace(seg, kind=kind, constraints=keep)), "type")
+            self._with_segment(i, replace(seg, constraints=fitted)), what)
 
     # ---- a live edit, for dragging ----------------------------------------
 

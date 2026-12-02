@@ -41,7 +41,7 @@ from dimensions import (AngleItem, AnnotationItem, ContinuityItem,
                         PositionItem, annotation_items, span_geometry)
 from shaping import grab_point
 from inspector import SegmentInspector
-from model import KINDS, ProfileModel, describe
+from model import ProfileModel, describe
 from profile import evaluate
 
 BG = QColor("#fbfbfd")
@@ -499,19 +499,21 @@ class EditorWindow(QMainWindow):
         h.setSectionResizeMode(3, QHeaderView.Stretch)
         self.table.itemSelectionChanged.connect(self._selection_changed)
 
-        buttons = QHBoxLayout()
-        for kind in KINDS:
-            b = QPushButton(f"+ {kind}", box)
-            b.clicked.connect(lambda _=False, k=kind: self._add(k))
-            buttons.addWidget(b)
-
+        # One button, because there is no type to choose: a new segment is the
+        # plainest thing that has a shape, and saying more about it in the
+        # panel above is what turns it into an arc or a spiral. One button
+        # does not need a row of its own, so it sits with the other two that
+        # act on a segment.
         tail = QHBoxLayout()
+        self.add_button = QPushButton("+ segment", box)
+        self.add_button.clicked.connect(self._add)
         self.undo_button = QPushButton("Undo", box)
         self.undo_button.clicked.connect(self._undo)
         self.redo_button = QPushButton("Redo", box)
         self.redo_button.clicked.connect(self._redo)
         self.delete_button = QPushButton("Delete", box)
         self.delete_button.clicked.connect(self._delete)
+        tail.addWidget(self.add_button)
         tail.addWidget(self.delete_button)
         tail.addStretch(1)
         tail.addWidget(self.undo_button)
@@ -522,7 +524,6 @@ class EditorWindow(QMainWindow):
         lay.addWidget(self.table, 1)
         lay.addWidget(self.inspector)
         lay.addWidget(self.where)
-        lay.addLayout(buttons)
         lay.addLayout(tail)
         return box
 
@@ -534,14 +535,16 @@ class EditorWindow(QMainWindow):
         sel = self.selected
         return len(self.model.segments) if sel is None else sel + 1
 
-    def _add(self, kind):
+    def _add(self):
         was_empty = not self.model.segments
         at = self.insert_at
-        err = self.model.insert(at, self.model.default_segment(kind, at))
+        err = self.model.insert(at, self.model.default_segment(at))
         if err:
             self.hint.setText(err)
             return
-        self.hint.setText(f"inserted {kind} at position {at}")
+        self.hint.setText(f"inserted a {self.model.segments[at].kind} at "
+                          f"position {at} -- add constraints to change what "
+                          f"it is")
         self.table.selectRow(at)
         if was_empty:
             self.view.fit(self._bounds())
@@ -1089,22 +1092,22 @@ class EditorWindow(QMainWindow):
 
 
 DEMO = [
-    Segment("line", [Constraint("length", 12.0)], name="fade"),
+    Segment([Constraint("length", 12.0)], name="fade"),
     # how far out the working section reaches, in world x
-    Segment("spiral", [Constraint("radius_start", 0.0, PREV),
-                       Constraint("radius_end", 45.0),
-                       Constraint("x", 38.0)], name="working"),
+    Segment([Constraint("radius_start", 0.0, PREV),
+             Constraint("radius_end", 45.0),
+             Constraint("x", 38.0)], name="working"),
     # an angle against a named node a segment back
-    Segment("arc", [Constraint("radius", 0.0, PREV),
-                    Constraint("angle", 20.0, "working")], name="hold"),
+    Segment([Constraint("radius", 0.0, PREV),
+             Constraint("angle", 20.0, "working")], name="hold"),
     # an absolute heading: an angle against the start
-    Segment("spiral", [Constraint("radius_start", 0.0, PREV),
-                       Constraint("radius_end", -60.0),
-                       Constraint("angle", 42.0)], name="reflex"),
+    Segment([Constraint("radius_start", 0.0, PREV),
+             Constraint("radius_end", -60.0),
+             Constraint("angle", 42.0)], name="reflex"),
     # an overall length and a tip height, which between them fix the tip and
     # leave the radius to fall out of them
-    Segment("arc", [Constraint("length", 100.0, START),
-                    Constraint("y", 44.0)], name="tip"),
+    Segment([Constraint("length", 100.0, START),
+             Constraint("y", 44.0)], name="tip"),
 ]
 
 

@@ -17,11 +17,11 @@ through the model's transactional commit and comes back as a message.
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QComboBox, QFrame, QGridLayout, QLabel, QLineEdit,
+                               QPushButton,
                                QSizePolicy, QWidget)
 
-from constraints import (ALLOWED, CONTINUABLE, PREV, QUANTITIES,
+from constraints import (ALLOWED, CONTINUABLE, KIND_OF_COUNT, PREV, QUANTITIES,
                          RADIUS_QUANTITIES, START, measure)
-from model import KINDS
 
 UNITS = {"angle": "deg", "length": "", "x": "", "y": "",
          "radius": "radius, 0 = straight",
@@ -106,12 +106,14 @@ class SegmentInspector(QWidget):
             return
         seg = self.model.segments[i]
 
+        # The type is shown, not chosen. It follows from how many constraints
+        # there are, so the only way to change it is to say more or less about
+        # the segment -- which is what the buttons at the ends of the rows do.
         self.grid.addWidget(QLabel("type"), 0, 0)
-        kind = QComboBox()
-        kind.addItems(KINDS)
-        kind.setCurrentText(seg.kind)
-        kind.currentTextChanged.connect(
-            lambda text, i=i: self._apply(lambda: self.model.set_type(i, text)))
+        kind = QLabel(f"<b>{seg.kind}</b>")
+        kind.setToolTip(f"{len(seg.constraints)} constraint(s) make it this. "
+                        "Add one and it becomes the next type up; remove one "
+                        "and it drops back.")
         self.grid.addWidget(kind, 0, 1, 1, 3)
 
         line = QFrame()
@@ -133,6 +135,15 @@ class SegmentInspector(QWidget):
                 lambda _, i=i, s=slot, w=quantity: self._apply(
                     lambda: self.model.set_quantity(i, s, w.currentData())))
             self.grid.addWidget(quantity, row, 1)
+            drop = QPushButton("\u2212")
+            drop.setFixedWidth(24)
+            drop.setToolTip("Say one thing less about this segment. It becomes "
+                            "a plainer type, and the shape will move.")
+            drop.setEnabled(len(seg.constraints) > min(KIND_OF_COUNT))
+            drop.clicked.connect(
+                lambda _=False, i=i, s=slot: self._apply(
+                    lambda: self.model.remove_constraint(i, s)))
+            self.grid.addWidget(drop, row, 4)
 
             radius = con.quantity in RADIUS_QUANTITIES
             continuous = (radius and con.quantity in CONTINUABLE
@@ -188,6 +199,17 @@ class SegmentInspector(QWidget):
             unit = UNITS.get(con.quantity, "")
             value.setToolTip(value.toolTip() or (f"in {unit}" if unit else ""))
             self.grid.addWidget(value, row, 3)
+
+        row = 2 + len(seg.constraints)
+        more = QPushButton("+ constraint")
+        more.setToolTip("Say one more thing about this segment. It becomes a "
+                        "richer type, and the new slot is measured off the "
+                        "shape it has now, so nothing moves.")
+        more.setEnabled(len(seg.constraints) < max(KIND_OF_COUNT))
+        more.clicked.connect(
+            lambda _=False, i=i: self._apply(
+                lambda: self.model.add_constraint(i)))
+        self.grid.addWidget(more, row, 1, 1, 3)
 
         self.grid.setColumnStretch(1, 2)
         self.grid.setColumnStretch(2, 2)

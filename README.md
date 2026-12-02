@@ -1,10 +1,20 @@
 # Profile editor
 
 A prototype for designing bow limb profiles as a chain of constrained
-segments. A profile is a sequence of **line**, **arc** and **spiral**
-segments; each carries exactly as many constraints as it has degrees of
-freedom (1, 2 and 3 respectively), and the solver marches along the chain
-working out the shape that satisfies them.
+segments. The solver marches along the chain working out the shape that
+satisfies them.
+
+A segment has three unknowns -- a length and a curvature at each end -- and
+its **type is whatever supplies the ones you do not**. Say one thing about it
+and the other two have to come from somewhere, so it is a straight **line**.
+Say two and one is left over, so the curvature is constant: an **arc**. Say
+three and nothing is left, so the curvature is free to vary: a **spiral**.
+
+So the type is not a separate choice. There is one "+ segment" action, and
+adding or removing a constraint is what moves a segment between the three.
+The type is shown in the table and the panel so you can see what you have.
+Adding says more about a shape that already exists, so it never moves;
+removing frees something up, so it can.
 
 Constraints are written as `quantity = value [reference]`, where the
 reference is the start of the profile, the previous node, or a named earlier

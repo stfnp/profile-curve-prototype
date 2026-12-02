@@ -121,6 +121,7 @@ def is_continuous(constraint):
             and float(constraint.value) == 0.0)
 
 DOF = {"line": 1, "arc": 2, "spiral": 3}
+KIND_OF_COUNT = {count: kind for kind, count in DOF.items()}
 
 ALLOWED = {
     "line":   {"length", "x", "y"},
@@ -141,9 +142,26 @@ class Constraint:
 
 @dataclass
 class Segment:
-    kind: str                               # "line", "arc", "spiral"
+    """A piece of profile, and everything said about it.
+
+    What TYPE it is does not appear here, because it is not a separate thing
+    to decide. A segment has three unknowns -- a length and two curvatures --
+    and the type is whatever supplies the ones the constraints do not: say one
+    thing and the other two rows have to come from somewhere, so it is
+    straight; say two and one row is left, so the curvature is constant; say
+    three and nothing is left over, so the curvature is free to vary.
+
+    So the count decides the type, and it is read off rather than stored.
+    There is no way to hold a segment that claims to be an arc while carrying
+    three constraints, because there is nowhere to write such a claim down.
+    """
+
     constraints: list = field(default_factory=list)
     name: str = ""
+
+    @property
+    def kind(self):
+        return KIND_OF_COUNT.get(len(self.constraints), "?")
 
 
 class ProfileError(Exception):
@@ -253,26 +271,29 @@ def plan(start, segments):
 
     out = []
     for i, seg in enumerate(segments):
-        if seg.kind not in DOF:
-            raise ProfileError(i, f"unknown segment type {seg.kind!r} "
-                                  "(line, arc or spiral)")
+        if len(seg.constraints) not in KIND_OF_COUNT:
+            raise ProfileError(
+                i, f"a segment takes {min(KIND_OF_COUNT)} to "
+                   f"{max(KIND_OF_COUNT)} constraints, but "
+                   f"{len(seg.constraints)} were given")
         lowered, seen = [], set()
         for con in seg.constraints:
             if con.quantity not in QUANTITIES:
                 raise ProfileError(i, f"unknown quantity {con.quantity!r}; "
                                       f"known: {sorted(QUANTITIES)}")
             if con.quantity not in ALLOWED[seg.kind]:
-                raise ProfileError(i, f"{con.quantity!r} is not a quantity of "
-                                      f"{_a(seg.kind)}; allowed: "
-                                      f"{sorted(ALLOWED[seg.kind])}")
+                # the count made this segment what it is, so say that rather
+                # than blame a type the user never picked
+                raise ProfileError(
+                    i, f"{con.quantity!r} does not apply to "
+                       f"{_a(seg.kind)}, which is what {len(seg.constraints)} "
+                       f"constraints make this; allowed here: "
+                       f"{sorted(ALLOWED[seg.kind])}")
             low = _lower(con, i, names, start)
             if low.key in seen:
                 raise ProfileError(i, f"{con.quantity!r} is constrained twice")
             seen.add(low.key)
             lowered.append(low)
-        if len(lowered) != DOF[seg.kind]:
-            raise ProfileError(i, f"{_a(seg.kind)} takes exactly {DOF[seg.kind]} "
-                                  f"constraint(s), but {len(lowered)} were given")
         out.append(lowered)
     return out
 
