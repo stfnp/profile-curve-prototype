@@ -36,7 +36,7 @@ from PySide6.QtWidgets import (QApplication, QGraphicsEllipseItem,
                                QTableWidgetItem, QVBoxLayout, QWidget)
 
 from constraints import PREV, START, Constraint, Segment
-from dimensions import (AngleItem, AnnotationItem, ContinuityItem, LengthItem,
+from dimensions import (AngleItem, AnnotationItem, ContinuityItem,
                         PositionItem, annotation_items, span_geometry)
 from shaping import grab_point
 from inspector import SegmentInspector

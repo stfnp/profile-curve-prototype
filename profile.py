@@ -53,14 +53,13 @@ Branch selection (deterministic)
     (no loops). Among the remaining solutions the one with the smallest L wins;
     if L is fixed by the constraints, the smallest |dtheta|.
 
-Requires numpy, scipy, matplotlib.
+Requires numpy and scipy. Drawing lives in plots.py.
 """
 
 from dataclasses import dataclass, field
 from itertools import product
 import numpy as np
 from scipy.optimize import brentq, least_squares
-import matplotlib.pyplot as plt
 
 MAX_TURN_DEG = 180.0      # max |theta(s) - theta_start| within one segment
 N_GAUSS = 32              # quadrature points per segment
@@ -460,50 +459,3 @@ def solve_chain(start, segments, max_turn_deg=MAX_TURN_DEG):
         solved.append(s)
         st = s.end
     return solved, None
-
-
-# =============================================================================
-# Output
-# =============================================================================
-
-def report(solved, error):
-    print(f"{'#':>2} {'name':<10} {'type':<8} {'method':<10} {'L':>9} {'k_start':>10} "
-          f"{'k_end':>10} {'x_end':>9} {'y_end':>9} {'theta_end':>10}  note")
-    for i, s in enumerate(solved):
-        note = f"jump dk = {s.jump:+.4g}" if abs(s.jump) > 1e-9 else "G2 here"
-        print(f"{i:2d} {s.segment.name:<10} {s.segment.kind:<8} {s.method:<10} "
-              f"{s.L:9.4f} {s.k0:10.4g} {s.k1:10.4g} {s.end.x:9.4f} {s.end.y:9.4f} "
-              f"{np.degrees(s.end.theta):10.3f}  {note}")
-    if solved:
-        print(f"   total length {sum(s.L for s in solved):.4f}")
-    if error:
-        print(f"!! segment {error[0]} failed: {error[1]}")
-
-
-def plot(solved, error, title, filename=None):
-    fig, (ax, axk) = plt.subplots(2, 1, figsize=(10, 8),
-                                  gridspec_kw=dict(height_ratios=[2.2, 1]))
-    s_off = 0.0
-    for i, s in enumerate(solved):
-        ss = np.linspace(0, s.L, 300)
-        x, y, _, kk = evaluate(s.start.x, s.start.y, s.start.theta, s.k0, s.k1, s.L, ss)
-        line, = ax.plot(x, y, lw=2.5,
-                        label=f"{i}: {s.segment.name or s.segment.kind} "
-                              f"({s.segment.kind}, {s.method})")
-        axk.plot(ss + s_off, kk, lw=2, color=line.get_color())
-        if abs(s.jump) > 1e-9:
-            axk.plot([s_off, s_off], [s.start.kappa, s.k0], "r:", lw=1.5)
-            axk.plot([s_off], [s.k0], "r.", ms=7)
-        s_off += s.L
-    nodes = [solved[0].start] + [s.end for s in solved] if solved else []
-    ax.plot([n.x for n in nodes], [n.y for n in nodes], "ko", ms=4, zorder=5)
-    ax.set_title(f"{title}\n(segment {error[0]} failed -- see console)", color="C3") \
-        if error else ax.set_title(title)
-    ax.set_aspect("equal", adjustable="datalim")
-    ax.grid(True, alpha=0.3); ax.legend(fontsize=8, loc="best")
-    axk.axhline(0, color="k", lw=0.6); axk.grid(True, alpha=0.3)
-    axk.set_xlabel("arc length s"); axk.set_ylabel("curvature k")
-    fig.tight_layout()
-    if filename:
-        fig.savefig(filename, dpi=130)
-    return fig, ax, axk

@@ -49,10 +49,5 @@ nosetests.xml
 .DS_Store
 Thumbs.db
 
-# Matplotlib/Qt output written by the example scripts. The plots that are
-# checked in are tracked already, so this only catches new ones.
+# Screenshots written by `python editor.py --shot out.png`.
 /*.png
-!/profile.png
-!/rails_arc.png
-!/rails_reflex.png
-!/rails_working.png
