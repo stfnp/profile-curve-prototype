@@ -16,7 +16,7 @@ through the model's transactional commit and comes back as a message.
 """
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (QComboBox, QFrame, QGridLayout, QLabel, QLineEdit,
+from PySide6.QtWidgets import (QComboBox, QGridLayout, QLabel, QLineEdit,
                                QPushButton,
                                QSizePolicy, QWidget)
 
@@ -123,24 +123,11 @@ class SegmentInspector(QWidget):
             return
         seg = self.model.segments[i]
 
-        # The type is shown, not chosen. It follows from how many constraints
-        # there are, so the only way to change it is to say more or less about
-        # the segment -- which is what the buttons at the ends of the rows do.
-        self.grid.addWidget(QLabel("type"), 0, 0)
-        kind = QLabel(f"<b>{seg.kind}</b>")
-        kind.setToolTip(f"{len(seg.constraints)} constraint(s) make it this. "
-                        "Add one and it becomes the next type up; remove one "
-                        "and it drops back.")
-        self.grid.addWidget(kind, 0, 1, 1, 3)
-
-        line = QFrame()
-        line.setFrameShape(QFrame.HLine)
-        line.setFrameShadow(QFrame.Sunken)
-        self.grid.addWidget(line, 1, 0, 1, 4)
-
+        # No caption: the type is in the list above, and here it would only
+        # repeat what the number of rows already shows.
         used = {c.quantity for c in seg.constraints}
         for slot, con in enumerate(seg.constraints):
-            row = 2 + slot
+            row = slot
             self.grid.addWidget(QLabel(f"{slot + 1}"), row, 0)
 
             quantity = QComboBox()
@@ -217,7 +204,7 @@ class SegmentInspector(QWidget):
             value.setToolTip(value.toolTip() or (f"in {unit}" if unit else ""))
             self.grid.addWidget(value, row, 3)
 
-        row = 2 + len(seg.constraints)
+        row = len(seg.constraints)
         more = QPushButton("+ constraint")
         more.setToolTip("Say one more thing about this segment. It becomes a "
                         "richer type, and the new slot is measured off the "

@@ -42,7 +42,7 @@ from dimensions import (AngleItem, AnnotationItem, ContinuityItem,
                         PositionItem, annotation_items, span_geometry)
 from shaping import grab_point
 from inspector import SegmentInspector
-from model import ProfileModel, describe
+from model import ProfileModel
 from profile import evaluate
 
 BG = QColor("#fbfbfd")
@@ -548,39 +548,38 @@ class EditorWindow(QMainWindow):
         lay = QVBoxLayout(box)
         lay.setContentsMargins(8, 8, 8, 8)
 
-        self.where = QLabel("", box)
-        self.where.setWordWrap(True)
-        f = QFont()
-        f.setPointSize(9)
-        self.where.setFont(f)
-
-        self.table = SegmentTable(0, 3, box)
-        self.table.setHorizontalHeaderLabels(["#", "type", "constraints"])
+        # just the index and the type: the constraints themselves are below,
+        # where they can be read and edited rather than only read
+        self.table = SegmentTable(0, 2, box)
+        self.table.setHorizontalHeaderLabels(["#", "type"])
         self.table.verticalHeader().setVisible(False)
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
         self.table.setSelectionMode(QTableWidget.SingleSelection)
         self.table.setEditTriggers(QTableWidget.NoEditTriggers)
         h = self.table.horizontalHeader()
         h.setSectionResizeMode(0, QHeaderView.ResizeToContents)
-        h.setSectionResizeMode(1, QHeaderView.ResizeToContents)
-        h.setSectionResizeMode(2, QHeaderView.Stretch)
+        h.setSectionResizeMode(1, QHeaderView.Stretch)
         self.table.itemSelectionChanged.connect(self._selection_changed)
 
-        # One button, because there is no type to choose: a new segment is the
-        # plainest thing that has a shape, and saying more about it in the
-        # panel above is what turns it into an arc or a spiral. One button
-        # does not need a row of its own, so it sits with the other two that
-        # act on a segment.
+        # No type to choose -- a new segment is the plainest thing that has a
+        # shape, and saying more about it in the panel above is what turns it
+        # into an arc or a spiral. What there IS to choose is where it goes,
+        # which is the same before/after the context menu offers.
         tail = QHBoxLayout()
-        self.add_button = QPushButton("+ segment", box)
-        self.add_button.clicked.connect(self._add)
+        self.before_button = QPushButton("Add before", box)
+        self.before_button.clicked.connect(
+            lambda: self._insert_at(self.insert_before))
+        self.after_button = QPushButton("Add after", box)
+        self.after_button.clicked.connect(
+            lambda: self._insert_at(self.insert_after))
         self.undo_button = QPushButton("Undo", box)
         self.undo_button.clicked.connect(self._undo)
         self.redo_button = QPushButton("Redo", box)
         self.redo_button.clicked.connect(self._redo)
         self.delete_button = QPushButton("Delete", box)
         self.delete_button.clicked.connect(self._delete)
-        tail.addWidget(self.add_button)
+        tail.addWidget(self.before_button)
+        tail.addWidget(self.after_button)
         tail.addWidget(self.delete_button)
         tail.addStretch(1)
         tail.addWidget(self.undo_button)
@@ -590,20 +589,29 @@ class EditorWindow(QMainWindow):
 
         lay.addWidget(self.table, 1)
         lay.addWidget(self.inspector)
-        lay.addWidget(self.where)
+        # the panel ends here; what follows acts on the whole segment
+        lay.addSpacing(8)
+        rule = QFrame(box)
+        rule.setFrameShape(QFrame.HLine)
+        rule.setFrameShadow(QFrame.Sunken)
+        lay.addWidget(rule)
+        lay.addSpacing(8)
         lay.addLayout(tail)
         return box
 
     # ---- edits ------------------------------------------------------------
 
     @property
-    def insert_at(self):
-        """Insert after the selected segment; append when nothing is selected."""
+    def insert_before(self):
+        """Where "before" puts one: in front of the selection, or of the lot."""
+        sel = self.selected
+        return 0 if sel is None else sel
+
+    @property
+    def insert_after(self):
+        """And "after": behind the selection, or at the end of the profile."""
         sel = self.selected
         return len(self.model.segments) if sel is None else sel + 1
-
-    def _add(self):
-        self._insert_at(self.insert_at)
 
     def _insert_at(self, at):
         was_empty = not self.model.segments
@@ -818,7 +826,7 @@ class EditorWindow(QMainWindow):
                            ).triggered.connect(
                 lambda *_, at=index + 1: self._insert_at(at))
             menu.addSeparator()
-            menu.addAction(f"Delete segment {index}"
+            menu.addAction("Delete segment"
                            ).triggered.connect(
                 lambda *_, i=index: self._delete_segment(i))
         return menu
@@ -1109,16 +1117,6 @@ class EditorWindow(QMainWindow):
         self.delete_button.setEnabled(self.selected is not None)
         self.update_selection()
         self.inspector.set_index(self.selected)
-        self._update_where()
-
-    def _update_where(self):
-        i = self.selected
-        if i is None:
-            self.where.setText("Nothing selected -- a new segment is appended at "
-                               "the end.")
-        else:
-            self.where.setText(f"A new segment is inserted after segment {i}, "
-                               f"at position {i + 1}.")
 
     # ---- rendering --------------------------------------------------------
 
@@ -1144,7 +1142,6 @@ class EditorWindow(QMainWindow):
         self.rebuild_scene()
         self.update_selection()
         self.inspector.set_index(self.selected)
-        self._update_where()
         self.delete_button.setEnabled(self.selected is not None)
         self.undo_button.setEnabled(self.model.can_undo)
         self.redo_button.setEnabled(self.model.can_redo)
@@ -1154,12 +1151,8 @@ class EditorWindow(QMainWindow):
         self.table.blockSignals(True)
         self.table.setRowCount(len(self.model.segments))
         for i, seg in enumerate(self.model.segments):
-            text = ",  ".join(describe(c) for c in seg.constraints)
-            for col, value in enumerate((str(i), seg.kind, text)):
-                item = QTableWidgetItem(value)
-                if col == 2:
-                    item.setToolTip(text)
-                self.table.setItem(i, col, item)
+            for col, value in enumerate((str(i), seg.kind)):
+                self.table.setItem(i, col, QTableWidgetItem(value))
         self.table.blockSignals(False)
         if keep is not None and keep < self.table.rowCount():
             self.table.selectRow(keep)

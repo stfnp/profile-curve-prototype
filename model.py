@@ -468,16 +468,3 @@ class ProfileModel:
         self.error = None
         self._notify()
         return True
-
-
-# ---------------------------------------------------------------------------
-
-def describe(constraint):
-    """Short text for one constraint, as the list shows it."""
-    v = constraint.value
-    value = "f(...)" if callable(v) else f"{float(v):g}"
-    ref = constraint.reference
-    label = ("" if ref is None else
-             ref.label if hasattr(ref, "label") else f"node {ref}")
-    suffix = "" if label in ("", "START") else f" [{label}]"
-    return f"{constraint.quantity} = {value}{suffix}"
