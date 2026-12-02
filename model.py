@@ -50,6 +50,18 @@ PAD_ORDER = {
 DEFAULT_LENGTH = 20.0        # for the very first segment, in model units
 
 
+def _node_reference(constraint):
+    """The node index a constraint names outright, or None.
+
+    START and PREV are not node indices: they are a datum and a relative, and
+    neither moves when the profile is edited, so neither needs renumbering.
+    """
+    ref = constraint.reference
+    if isinstance(ref, int) and not isinstance(ref, bool):
+        return ref
+    return None
+
+
 class ProfileModel:
     def __init__(self, start=None):
         self.start = start or State(0.0, 0.0, 0.0, 0.0)
@@ -80,16 +92,6 @@ class ProfileModel:
     def total_length(self):
         return sum(s.L for s in self.solved)
 
-    def names(self):
-        return {s.name for s in self.segments if s.name}
-
-    def _unique_name(self, kind):
-        used = self.names()
-        n = 1
-        while f"{kind}{n}" in used:
-            n += 1
-        return f"{kind}{n}"
-
     def _commit(self, candidate, what="edit"):
         """Solve `candidate` and adopt it only if the whole profile solves.
 
@@ -102,8 +104,7 @@ class ProfileModel:
         solved, error = solve_profile(self.start, candidate)
         if error is not None:
             i, msg = error
-            where = candidate[i].name or f"#{i}" if i < len(candidate) else "?"
-            return f"{what} refused: segment {i} ({where}) does not solve -- {msg}"
+            return f"{what} refused: segment {i} does not solve -- {msg}"
         self._undo.append((list(self.segments), self.solved))
         self._redo.clear()          # a fresh edit invalidates the redo history
         self.segments, self.solved, self.error = candidate, solved, None
@@ -130,14 +131,33 @@ class ProfileModel:
         L = (self.total_length / len(self.solved)) if self.solved else DEFAULT_LENGTH
         L = max(L, 1e-3)
         return Segment([Constraint("length", L)],
-                       name=self._unique_name(KIND_OF_COUNT[1]))
+                       )
 
     # ---- structural edits -------------------------------------------------
+
+    def _renumbered_for_insert(self, at):
+        """Every segment with its node references moved up past `at`.
+
+        Inserting adds a node, so the ones after it all shift up by one and a
+        constraint that said "node 3" has to go on meaning the same place.
+        Node `at` and anything before it are untouched, which is why appending
+        at the end never renumbers anything.
+        """
+        out = []
+        for seg in self.segments:
+            cons = list(seg.constraints)
+            for slot, con in enumerate(cons):
+                node = _node_reference(con)
+                if node is not None and node > at:
+                    cons[slot] = replace(con, reference=node + 1)
+            out.append(replace(seg, constraints=cons))
+        return out
 
     def insert(self, index, segment):
         """Insert at `index`. Returns None, or a message if the profile broke."""
         index = max(0, min(index, len(self.segments)))
-        candidate = self.segments[:index] + [segment] + self.segments[index:]
+        moved = self._renumbered_for_insert(index)
+        candidate = moved[:index] + [segment] + moved[index:]
         return self._commit(candidate, "insert")
 
     def append(self, segment):
@@ -146,35 +166,46 @@ class ProfileModel:
     def delete(self, index):
         """Remove a segment.
 
-        Constraints further down that referenced it BY NAME would dangle, so
-        they are frozen first: rewritten against START with the value they hold
-        right now, which keeps what they meant instead of breaking. PREV
-        references need nothing -- they are relative, so after the removal they
-        simply mean "continuous with whatever is in front of me now".
+        A reference is a node INDEX, so removing a segment moves most of them:
+        every node past the one that disappears shifts down by one, and a
+        constraint still has to mean the node it meant before. The one that
+        cannot is a reference to the vanishing node itself -- the end of the
+        segment being deleted -- and that is frozen instead: rewritten against
+        START with the value it holds right now, which keeps what it meant
+        rather than breaking.
+
+        PREV needs nothing either way. It is relative, so after the removal it
+        simply means "continuous with whatever is in front of me now".
         """
         if not 0 <= index < len(self.segments):
             return "nothing to delete"
-        name = self.segments[index].name
+        gone = index + 1                 # the node that will not exist
         candidate, frozen = [], []
         for i, seg in enumerate(self.segments):
             if i == index:
                 continue
             cons = list(seg.constraints)
-            if name and i > index:
-                for slot, con in enumerate(cons):
-                    if isinstance(con.reference, str) and con.reference == name:
-                        cons[slot] = Constraint(
-                            con.quantity,
-                            measure(con.quantity, START, i, self.segments,
-                                    self.start, self.solved),
-                            START)
-                        frozen.append(f"{seg.name or f'#{i}'}.{con.quantity}")
+            for slot, con in enumerate(cons):
+                node = _node_reference(con)
+                if node is None:
+                    continue
+                if node == gone:
+                    cons[slot] = Constraint(
+                        con.quantity,
+                        measure(con.quantity, START, i, self.segments,
+                                self.start, self.solved),
+                        START)
+                    # i - 1: its index once this one is gone, which is the
+                    # number the user will be looking at
+                    frozen.append(f"segment {i - 1}.{con.quantity}")
+                elif node > gone:
+                    cons[slot] = replace(con, reference=node - 1)
             candidate.append(replace(seg, constraints=cons))
 
         message = self._commit(candidate, "delete")
         if message is None and frozen:
             self.note = (f"froze {len(frozen)} constraint(s) that referenced "
-                         f"'{name}': {', '.join(frozen)}")
+                         f"node {gone}: {', '.join(frozen)}")
         return message
 
     def _with_segment(self, i, seg):
@@ -236,23 +267,17 @@ class ProfileModel:
     def set_reference_to_node(self, i, slot, node):
         """Point a slot at a node of the profile, by index.
 
-        The three reference forms come out of one gesture: node 0 is START, the
-        segment's own start node is PREV, and anything between is the name of
-        the segment that ends there -- given one if it has none, since that is
-        the moment the name starts carrying weight.
+        The three reference forms come out of one gesture: node 0 is START,
+        the segment's own start node is PREV, and anything between is that
+        node's index outright. The first two are kept rather than written as
+        indices because they mean more than a position -- node 0 is the datum
+        and PREV is relative -- and because an edit elsewhere leaves them
+        alone.
         """
         if not 0 <= node <= i:
             return "a constraint can only look back"
         segments = list(self.segments)
-        if node == 0:
-            reference = START
-        elif node == i:
-            reference = PREV
-        else:
-            target = segments[node - 1]
-            reference = target.name or self._unique_name(target.kind)
-            if not target.name:
-                segments[node - 1] = replace(target, name=reference)
+        reference = START if node == 0 else PREV if node == i else node
 
         cons = list(segments[i].constraints)
         quantity = cons[slot].quantity
@@ -383,8 +408,7 @@ class ProfileModel:
         solved, error = self._solve_after(candidate, drag.i, segment)
         if error is not None:
             i, msg = error
-            where = candidate[i].name or f"#{i}"
-            return reached, missed, f"would break '{where}' -- {msg}"
+            return reached, missed, f"would break segment {i} -- {msg}"
         self.segments, self.solved, self.error = candidate, solved, None
         self._notify()
         return reached, missed, None
@@ -453,6 +477,7 @@ def describe(constraint):
     v = constraint.value
     value = "f(...)" if callable(v) else f"{float(v):g}"
     ref = constraint.reference
-    label = "" if ref is None else (ref.label if hasattr(ref, "label") else str(ref))
+    label = ("" if ref is None else
+             ref.label if hasattr(ref, "label") else f"node {ref}")
     suffix = "" if label in ("", "START") else f" [{label}]"
     return f"{constraint.quantity} = {value}{suffix}"

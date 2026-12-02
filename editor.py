@@ -554,8 +554,8 @@ class EditorWindow(QMainWindow):
         f.setPointSize(9)
         self.where.setFont(f)
 
-        self.table = SegmentTable(0, 4, box)
-        self.table.setHorizontalHeaderLabels(["#", "name", "type", "constraints"])
+        self.table = SegmentTable(0, 3, box)
+        self.table.setHorizontalHeaderLabels(["#", "type", "constraints"])
         self.table.verticalHeader().setVisible(False)
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
         self.table.setSelectionMode(QTableWidget.SingleSelection)
@@ -563,8 +563,7 @@ class EditorWindow(QMainWindow):
         h = self.table.horizontalHeader()
         h.setSectionResizeMode(0, QHeaderView.ResizeToContents)
         h.setSectionResizeMode(1, QHeaderView.ResizeToContents)
-        h.setSectionResizeMode(2, QHeaderView.ResizeToContents)
-        h.setSectionResizeMode(3, QHeaderView.Stretch)
+        h.setSectionResizeMode(2, QHeaderView.Stretch)
         self.table.itemSelectionChanged.connect(self._selection_changed)
 
         # One button, because there is no type to choose: a new segment is the
@@ -634,7 +633,7 @@ class EditorWindow(QMainWindow):
         self._delete_segment(self.selected)
 
     def _delete_segment(self, i):
-        name = self.model.segments[i].name or f"#{i}"
+        name = f"segment {i}"
         message = self.model.delete(i)
         if message:
             self.hint.setText(message)
@@ -747,8 +746,7 @@ class EditorWindow(QMainWindow):
         if message is not None:
             self.hint.setText(message)
         elif state["warn"] is not None:
-            self.hint.setText(f"{self.model.segments[i].name or f'#{i}'} will "
-                              f"not reach that -- "
+            self.hint.setText(f"segment {i} will not reach that -- "
                               f"{len(state['slots'])} value(s) to spend here")
         else:
             names = ", ".join(
@@ -811,15 +809,16 @@ class EditorWindow(QMainWindow):
             menu.addAction("Add segment at the end").triggered.connect(
                 lambda *_: self._insert_at(at))
         else:
-            name = self.model.segments[index].name or f"#{index}"
-            menu.addAction(f"Add segment before \u2018{name}\u2019"
+            # no name needed: the one you right-clicked is the one selected,
+            # and "before"/"after" can only mean relative to it
+            menu.addAction("Add segment before"
                            ).triggered.connect(
                 lambda *_, at=index: self._insert_at(at))
-            menu.addAction(f"Add segment after \u2018{name}\u2019"
+            menu.addAction("Add segment after"
                            ).triggered.connect(
                 lambda *_, at=index + 1: self._insert_at(at))
             menu.addSeparator()
-            menu.addAction(f"Delete segment \u2018{name}\u2019"
+            menu.addAction(f"Delete segment {index}"
                            ).triggered.connect(
                 lambda *_, i=index: self._delete_segment(i))
         return menu
@@ -830,8 +829,7 @@ class EditorWindow(QMainWindow):
             return "the start"
         if node == i:
             return "the previous node"
-        name = self.model.segments[node - 1].name
-        return f"'{name}'" if name else "that node"
+        return f"node {node}"
 
     # ---- dragging a dimension's reference end -----------------------------
 
@@ -1119,8 +1117,7 @@ class EditorWindow(QMainWindow):
             self.where.setText("Nothing selected -- a new segment is appended at "
                                "the end.")
         else:
-            name = self.model.segments[i].name or f"#{i}"
-            self.where.setText(f"A new segment is inserted after '{name}', "
+            self.where.setText(f"A new segment is inserted after segment {i}, "
                                f"at position {i + 1}.")
 
     # ---- rendering --------------------------------------------------------
@@ -1158,9 +1155,9 @@ class EditorWindow(QMainWindow):
         self.table.setRowCount(len(self.model.segments))
         for i, seg in enumerate(self.model.segments):
             text = ",  ".join(describe(c) for c in seg.constraints)
-            for col, value in enumerate((str(i), seg.name, seg.kind, text)):
+            for col, value in enumerate((str(i), seg.kind, text)):
                 item = QTableWidgetItem(value)
-                if col == 3:
+                if col == 2:
                     item.setToolTip(text)
                 self.table.setItem(i, col, item)
         self.table.blockSignals(False)
@@ -1271,22 +1268,25 @@ class EditorWindow(QMainWindow):
 
 
 DEMO = [
-    Segment([Constraint("length", 12.0)], name="fade"),
+    # 0: the fade
+    Segment([Constraint("length", 12.0)]),
     # how far out the working section reaches, in world x
     Segment([Constraint("radius_start", 0.0, PREV),
              Constraint("radius_end", 45.0),
-             Constraint("x", 38.0)], name="working"),
+             Constraint("x", 38.0)]),
     # an angle against a named node a segment back
     Segment([Constraint("radius", 0.0, PREV),
-             Constraint("angle", 20.0, "working")], name="hold"),
+             Constraint("angle", 20.0, PREV)]),
     # an absolute heading: an angle against the start
     Segment([Constraint("radius_start", 0.0, PREV),
              Constraint("radius_end", -60.0),
-             Constraint("angle", 42.0)], name="reflex"),
+             # measured from node 2, which is neither the start nor the
+             # node this segment begins at: the reference a drag is for
+             Constraint("angle", 25.0, 2)]),
     # an overall length and a tip height, which between them fix the tip and
     # leave the radius to fall out of them
     Segment([Constraint("length", 100.0, START),
-             Constraint("y", 44.0)], name="tip"),
+             Constraint("y", 44.0)]),
 ]
 
 

@@ -30,12 +30,15 @@ UNITS = {"angle": "deg", "length": "", "x": "", "y": "",
 
 
 def reference_options(segments, i):
-    """START, PREV, and the end node of every segment before i."""
+    """START, PREV, and every node a constraint here is allowed to look back to.
+
+    Node j is the end of segment j - 1, so the nodes in between are 1 .. i - 1;
+    node 0 is START and node i is PREV, which are offered under those names
+    because that is what they mean.
+    """
     out = [("START", START), ("PREV", PREV)]
-    for j in range(i):
-        name = segments[j].name
-        if name:
-            out.append((f"end of {name}", name))
+    for node in range(1, i):
+        out.append((f"node {node}", node))
     return out
 
 
@@ -46,8 +49,22 @@ def reference_of(constraint):
     return QUANTITIES[constraint.quantity][1]
 
 
-def same_reference(a, b):
-    return a is b if not isinstance(a, str) else a == b
+def same_reference(a, b, at):
+    """Do two references denote the same node of a constraint on segment `at`?
+
+    Compared by the node they resolve to, not by how they are written. A node
+    index that happens to equal 0 or `at` says the same thing as START or PREV
+    and has to select that entry, or the list would show the wrong one.
+    """
+    return _resolved(a, at) == _resolved(b, at)
+
+
+def _resolved(ref, at):
+    if ref is START:
+        return 0
+    if ref is PREV:
+        return at
+    return ref
 
 
 class SegmentInspector(QWidget):
@@ -169,7 +186,7 @@ class SegmentInspector(QWidget):
                 current = reference_of(con)
                 for text, ref in reference_options(self.model.segments, i):
                     reference.addItem(text, ref)
-                    if same_reference(ref, current):
+                    if same_reference(ref, current, i):
                         reference.setCurrentIndex(reference.count() - 1)
                 reference.currentIndexChanged.connect(
                     lambda _, i=i, s=slot, w=reference: self._apply(

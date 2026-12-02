@@ -138,7 +138,7 @@ def _a(kind):
 class Constraint:
     quantity: str
     value: Value
-    reference: Union[_Ref, str] = None      # None -> the quantity's default
+    reference: Union[_Ref, int] = None      # None -> the quantity's default
 
 @dataclass
 class Segment:
@@ -157,7 +157,6 @@ class Segment:
     """
 
     constraints: list = field(default_factory=list)
-    name: str = ""
 
     @property
     def kind(self):
@@ -190,23 +189,27 @@ def _node_s(solved, q):
 # Lowering
 # =============================================================================
 
-def _node_index(ref, i, names, quantity):
-    """Which node does `ref` denote, for the segment at index i?"""
+def _node_index(ref, i, quantity):
+    """Which node does `ref` denote, for the segment at index i?
+
+    START and PREV stay as they are because they mean different things: node 0
+    never moves, while PREV is relative and has to be, since it means "the
+    node I start at" wherever the segment ends up. Anything else is a node
+    index outright. Those do move when the profile is edited, so inserting and
+    deleting renumber them -- see ProfileModel.
+    """
     if ref is START:
         return 0
     if ref is PREV:
         return i
-    if isinstance(ref, str):
-        if ref not in names:
-            raise ProfileError(i, f"{quantity!r} references segment {ref!r}, "
-                                  f"which does not exist")
-        j = names[ref]
-        if j >= i:
-            raise ProfileError(i, f"{quantity!r} references segment {ref!r}, which is "
-                                  "not solved yet -- a constraint can only look back")
-        return j + 1
+    if isinstance(ref, int) and not isinstance(ref, bool):
+        if not 0 <= ref <= i:
+            raise ProfileError(i, f"{quantity!r} references node {ref}, which is "
+                                  "not solved yet -- a constraint can only look "
+                                  f"back, so at most node {i} here")
+        return ref
     raise ProfileError(i, f"{quantity!r} has reference {ref!r}; use START, PREV "
-                          "or the name of an earlier segment")
+                          "or the index of an earlier node")
 
 
 @dataclass
@@ -217,7 +220,7 @@ class Lowered:
     key: str                 # the solver's own constraint key
     value: Value             # as declared: a number or f(solved) -> float
     ref_node: int            # node index the quantity is measured against
-    ref_label: str           # "START", "PREV" or the segment name
+    ref_label: str           # "START", "PREV" or the node index
     at_node: int             # node the quantity belongs to
     fn: Callable             # f(solved) -> the value the solver wants
 
@@ -226,11 +229,11 @@ class Lowered:
         return float(self.value(solved)) if callable(self.value) else float(self.value)
 
 
-def _lower(con, i, names, start):
+def _lower(con, i, start):
     """One Constraint -> one Lowered."""
     key, default = QUANTITIES[con.quantity]
     ref = con.reference if con.reference is not None else default
-    q = _node_index(ref, i, names, con.quantity)
+    q = _node_index(ref, i, con.quantity)
     label = ref.label if isinstance(ref, _Ref) else ref
     # curvature_start belongs to this segment's start node, everything else to
     # its end node
@@ -262,13 +265,6 @@ def _lower(con, i, names, start):
 
 def plan(start, segments):
     """Resolve every constraint. Returns one list of Lowered per segment."""
-    names = {}
-    for j, seg in enumerate(segments):
-        if seg.name:
-            if seg.name in names:
-                raise ProfileError(j, f"duplicate segment name {seg.name!r}")
-            names[seg.name] = j
-
     out = []
     for i, seg in enumerate(segments):
         if len(seg.constraints) not in KIND_OF_COUNT:
@@ -289,7 +285,7 @@ def plan(start, segments):
                        f"{_a(seg.kind)}, which is what {len(seg.constraints)} "
                        f"constraints make this; allowed here: "
                        f"{sorted(ALLOWED[seg.kind])}")
-            low = _lower(con, i, names, start)
+            low = _lower(con, i, start)
             if low.key in seen:
                 raise ProfileError(i, f"{con.quantity!r} is constrained twice")
             seen.add(low.key)
@@ -300,7 +296,7 @@ def plan(start, segments):
 
 def compile_segments(start, segments):
     """Declarative segments -> profile.Segment with callable constraints."""
-    return [_profile.Segment(seg.kind, {l.key: l.fn for l in p}, seg.name)
+    return [_profile.Segment(seg.kind, {l.key: l.fn for l in p})
             for seg, p in zip(segments, plan(start, segments))]
 
 
@@ -316,9 +312,8 @@ def measure(quantity, reference, i, segments, start, solved):
     """
     if quantity not in QUANTITIES:
         raise ProfileError(i, f"unknown quantity {quantity!r}")
-    names = {s.name: j for j, s in enumerate(segments) if s.name}
     ref = reference if reference is not None else QUANTITIES[quantity][1]
-    q = _node_index(ref, i, names, quantity)
+    q = _node_index(ref, i, quantity)
     at = i if quantity == "radius_start" else i + 1
 
     if quantity == "length":

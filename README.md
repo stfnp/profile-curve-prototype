@@ -16,10 +16,12 @@ The type is shown in the table and the panel so you can see what you have.
 Adding says more about a shape that already exists, so it never moves;
 removing frees something up, so it can.
 
-Constraints are written as `quantity = value [reference]`, where the
-reference is the start of the profile, the previous node, or a named earlier
-segment. The editor draws every constraint on the canvas the way a technical
-drawing would, and most of them can be dragged.
+Constraints are written as `quantity = value [reference]`. The reference is
+the start of the profile, the node the segment begins at, or any earlier node
+by index -- and because an index is a position rather than an identity,
+inserting and deleting renumber the stored ones so they go on meaning the
+node they always meant. The editor draws every constraint on the canvas the
+way a technical drawing would, and most of them can be dragged.
 
 | file | what it holds |
 | --- | --- |
