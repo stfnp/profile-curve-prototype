@@ -119,7 +119,7 @@ class FilterBar(QFrame):
     KINDS = (("radius", "Show radius", True),
              ("length", "Show length", True),
              ("angle", "Show angles", True),
-             ("position", "Show positions", False))
+             ("position", "Show positions", True))
 
     def __init__(self, parent, on_change):
         super().__init__(parent)
@@ -881,9 +881,10 @@ class EditorWindow(QMainWindow):
 
 DEMO = [
     Segment("line", [Constraint("length", 12.0)], name="fade"),
+    # how far out the working section reaches, in world x
     Segment("spiral", [Constraint("radius_start", 0.0, PREV),
                        Constraint("radius_end", 45.0),
-                       Constraint("length", 26.0)], name="working"),
+                       Constraint("x", 38.0)], name="working"),
     # an angle against a named node a segment back
     Segment("arc", [Constraint("radius", 0.0, PREV),
                     Constraint("angle", 20.0, "working")], name="hold"),
@@ -891,17 +892,19 @@ DEMO = [
     Segment("spiral", [Constraint("radius_start", 0.0, PREV),
                        Constraint("radius_end", -60.0),
                        Constraint("angle", 42.0)], name="reflex"),
-    # an overall length: this one ends 90 along the whole profile
-    Segment("line", [Constraint("length", 100.0, START)], name="tip"),
+    # an overall length and a tip height, which between them fix the tip and
+    # leave the radius to fall out of them
+    Segment("arc", [Constraint("length", 100.0, START),
+                    Constraint("y", 44.0)], name="tip"),
 ]
 
 
 def load_demo(model):
     """Open with something to look at, rather than an empty canvas.
 
-    Between them these cover all three segment types, radii both as a value and
-    continuous, and lengths measured from the previous node, from a named one
-    and from the start.
+    Between them these cover all three segment types, every quantity there is,
+    radii both as a value and continuous, and references of all three kinds:
+    the previous node, a named one and the start.
     """
     for segment in DEMO:
         message = model.append(segment)

@@ -4,7 +4,8 @@ dimensions.py -- drawing-style annotation items for the editor canvas.
 
 Each kind of constraint gets the mark a draughtsman would use for it: a radius
 arrow, a length dimension offset from the curve, an angle arc at the vertex of
-two tangents. Continuity is the odd one out -- it is not a measurement but a
+two tangents, a cartesian offset on a baseline beside the part. Continuity is
+the odd one out -- it is not a measurement but a
 RELATION between two segments meeting at a node -- so it gets a small "=" badge
 at that node instead, the way a sketcher marks parallel or equal. Dressing
 continuity up as a dimension invited reading it as a number that could be
@@ -12,8 +13,9 @@ typed, which it cannot.
 
 Where a mark goes matters as much as what it is, because several of them share
 the curve. Radius arrows and "=" badges go INSIDE the bend, length dimensions
-OUTSIDE it, and an angle arc stands off beyond the node it measures, so the
-three families keep out of each other even on an S-curve.
+OUTSIDE it, an angle arc stands off beyond the node it measures, and the
+cartesian ones leave the curve altogether for baselines under and beside the
+whole profile. So the families keep out of each other even on an S-curve.
 
 Radius: an arrow perpendicular to the curve, pointing the way the curve
 bends, labelled with the radius -- how a technical drawing dimensions an arc.
@@ -187,18 +189,6 @@ class LengthItem(AnnotationItem):
         path.addEllipse(self.end_handle_rect().adjusted(-2, -2, 2, 2))
         return path
 
-    def _head(self, tip, towards, painter):
-        dx, dy = tip.x() - towards.x(), tip.y() - towards.y()
-        n = math.hypot(dx, dy) or 1.0
-        ux, uy = dx / n, dy / n
-        px, py = -uy, ux
-        wing = HEAD_PX * 0.42
-        painter.drawPolygon(QPolygonF([
-            tip,
-            QPointF(tip.x() - ux * HEAD_PX + px * wing, tip.y() - uy * HEAD_PX + py * wing),
-            QPointF(tip.x() - ux * HEAD_PX - px * wing, tip.y() - uy * HEAD_PX - py * wing),
-        ]))
-
     def paint(self, painter, option, widget=None):
         color = self.color
         pen = QPen(color)
@@ -235,8 +225,8 @@ class LengthItem(AnnotationItem):
 
         painter.setPen(Qt.NoPen)
         painter.setBrush(QBrush(color))
-        self._head(self.points[0], self.points[1], painter)
-        self._head(self.points[-1], self.points[-2], painter)
+        _arrow_head(painter, self.points[0], self.points[1])
+        _arrow_head(painter, self.points[-1], self.points[-2])
 
         painter.setFont(self._font())
         painter.setPen(QPen(color))
@@ -594,8 +584,9 @@ def length_items(model, px=1.0):
 
 def annotation_items(model, px=1.0):
     """Everything the canvas draws for the constraints of a profile."""
-    return (radius_items(model, px) + length_items(model, px)
-            + angle_items(model, px))
+    lengths = length_items(model, px)
+    return (radius_items(model, px) + lengths + angle_items(model, px)
+            + position_items(model, px, clear_of=lengths))
 
 
 # =============================================================================
@@ -604,7 +595,6 @@ def annotation_items(model, px=1.0):
 
 ANGLE_R_MIN = 30.0        # never a smaller measuring arc than this
 TAIL_PX = 15.0            # how far the drawn tangent runs on past the arc
-HEAD_ANGLE_PX = 8.0
 LABEL_GAP_PX = 13.0
 MIN_TURN_DEG = 0.6        # below this the two tangents are parallel
 
@@ -768,16 +758,10 @@ class AngleItem(AnnotationItem):
         # there -- square across the curve, since the arc meets it square
         side = 1.0 if self.turn >= 0 else -1.0
         run = _heading(self.theta_at + side * math.pi / 2)
-        nx, ny = -run.y(), run.x()
         painter.setPen(Qt.NoPen)
         painter.setBrush(QBrush(color))
-        painter.drawPolygon(QPolygonF([
-            tip,
-            QPointF(tip.x() - run.x() * HEAD_ANGLE_PX + nx * HEAD_ANGLE_PX * 0.42,
-                    tip.y() - run.y() * HEAD_ANGLE_PX + ny * HEAD_ANGLE_PX * 0.42),
-            QPointF(tip.x() - run.x() * HEAD_ANGLE_PX - nx * HEAD_ANGLE_PX * 0.42,
-                    tip.y() - run.y() * HEAD_ANGLE_PX - ny * HEAD_ANGLE_PX * 0.42),
-        ]))
+        _arrow_head(painter, tip,
+                    QPointF(tip.x() - run.x(), tip.y() - run.y()))
 
         painter.setFont(self._font())
         painter.setPen(QPen(color))
@@ -814,5 +798,298 @@ def angle_items(model, px=1.0):
                 QPointF((b[0] - a[0]) / px, -(b[1] - a[1]) / px),
                 theta_ref, theta_at, i, slot, stored)
             item.setPos(*a)
+            out.append((i, item))
+    return out
+
+
+# =============================================================================
+# Positions
+# =============================================================================
+
+BASE_GAP_PX = 24.0        # how far clear of everything else a baseline runs
+BASE_STEP_PX = 20.0       # ... and how much further out each stacked one goes
+X_SIDE = +1               # x baselines over the profile (+1) or under it (-1)
+Y_SIDE = +1               # y baselines to its right (+1) or to its left (-1)
+STUB_PX = 13.0            # the bit of line the outside heads stand on
+
+
+def _arrow_head(painter, tip, towards):
+    """A solid head at tip, pointing away from towards."""
+    dx, dy = tip.x() - towards.x(), tip.y() - towards.y()
+    n = math.hypot(dx, dy) or 1.0
+    ux, uy = dx / n, dy / n
+    nx, ny = -uy, ux
+    wing = HEAD_PX * 0.42
+    painter.drawPolygon(QPolygonF([
+        tip,
+        QPointF(tip.x() - ux * HEAD_PX + nx * wing,
+                tip.y() - uy * HEAD_PX + ny * wing),
+        QPointF(tip.x() - ux * HEAD_PX - nx * wing,
+                tip.y() - uy * HEAD_PX - ny * wing),
+    ]))
+
+
+def _runs(lo, hi, cut_from, cut_to):
+    """The interval (lo, hi) with (cut_from, cut_to) taken out of it."""
+    out = []
+    if cut_from > lo:
+        out.append((lo, min(cut_from, hi)))
+    if cut_to < hi:
+        out.append((max(cut_to, lo), hi))
+    return out
+
+
+class PositionItem(AnnotationItem):
+    """An x or y offset between two nodes, dimensioned on a baseline.
+
+    Positions are the one family that is not about the curve at all -- they
+    say where a node sits in the plane -- so they are drawn the way a drawing
+    dimensions a part rather than the way the other marks follow the shape:
+    witness lines carried out from the two nodes to a baseline clear of the
+    geometry, and the measurement between them there.
+
+    Every x dimension shares a baseline off one side of the profile and every
+    y one a baseline off another, stacked outwards where their spans overlap.
+    Sharing the baselines is the point: it makes a column of x ordinates line
+    up and be comparable, which is what anyone reading them wants to do.
+
+    Which sides they take is X_SIDE and Y_SIDE. The choice is not free of
+    consequence: a witness line runs from each node to its baseline, so the
+    side nearer the nodes gives short ones and the far side long ones that
+    cross the profile. Which looks better depends on the shape being drawn.
+    """
+
+    category = "position"
+
+    def __init__(self, axis, frm, base, shown, segment, slot, value):
+        super().__init__(segment, slot, editable=value is not None)
+        self.axis = axis          # "x" or "y"
+        self.frm = frm            # the reference node, local PIXELS
+        self.base = base          # the baseline: a local y for x, an x for y
+        self.shown = shown        # the offset the geometry HAS, for the label
+        self.value = value        # what the constraint stores, for the edit box
+        if self.editable:
+            self.setCursor(Qt.IBeamCursor)
+
+    @property
+    def label(self):
+        # no axis letter: the dimension line is horizontal or vertical, which
+        # says which one it is more plainly than a prefix would
+        return f"{self.shown:.4g}"
+
+    # ---- geometry, shared by painting and hit testing ---------------------
+
+    def _font(self):
+        font = QFont()
+        font.setPointSize(FONT_PT)
+        font.setItalic(not self.editable)
+        return font
+
+    def _crowded(self):
+        """Whether the span is too tight to carry the heads and the text.
+
+        A fixed threshold cannot answer this: "X6.667" needs three times the
+        room "X38" does, and the number is not known until the geometry is.
+        Too tight, and the heads go outside pointing in, with the text stood
+        off beside them -- which is what a drawing does with a narrow gap.
+        """
+        a, b = self._line()
+        span = abs(a.x() - b.x()) + abs(a.y() - b.y())
+        metrics = QFontMetricsF(self._font())
+        text = (metrics.horizontalAdvance(self.label) + 8 if self.axis == "x"
+                else metrics.height() + 4)
+        return span < 2 * HEAD_PX + 6 + text
+
+    def _line(self):
+        """The dimension line: (reference end, node end), in local PIXELS.
+
+        The item sits ON the constrained node, so that end is the origin.
+        """
+        if self.axis == "x":
+            return QPointF(self.frm.x(), self.base), QPointF(0.0, self.base)
+        return QPointF(self.base, self.frm.y()), QPointF(self.base, 0.0)
+
+    def _span(self):
+        """Where the two ends fall along the baseline, and the label's cut."""
+        a, b = self._line()
+        t0, t1 = (a.x(), b.x()) if self.axis == "x" else (a.y(), b.y())
+        box = self.label_rect()
+        cut = ((box.left(), box.right()) if self.axis == "x"
+               else (box.top(), box.bottom()))
+        return t0, t1, cut
+
+    def _point(self, t):
+        return (QPointF(t, self.base) if self.axis == "x"
+                else QPointF(self.base, t))
+
+    def label_rect(self):
+        a, b = self._line()
+        metrics = QFontMetricsF(self._font())
+        w, h = metrics.horizontalAdvance(self.label), metrics.height()
+        mid = QPointF(0.5 * (a.x() + b.x()), 0.5 * (a.y() + b.y()))
+        if self._crowded():
+            # No room on the line, so stand the text off it. Beside is no good
+            # for a y dimension: the two witness lines run horizontally right
+            # through there, which is what made the gap tight to begin with.
+            # Past the outside head, along the line, is clear for both.
+            mid = (QPointF(mid.x(), mid.y() - X_SIDE * h) if self.axis == "x"
+                   else QPointF(mid.x(),
+                                max(a.y(), b.y()) + STUB_PX + h / 2 + 3))
+        return QRectF(mid.x() - w / 2 - 3, mid.y() - h / 2, w + 6, h)
+
+    def boundingRect(self):
+        a, b = self._line()
+        box = QRectF(a, b).normalized()
+        box = box.united(QRectF(self.frm, QPointF(0.0, 0.0)).normalized())
+        return box.united(self.label_rect()).adjusted(-14, -14, 14, 14)
+
+    def shape(self):
+        a, b = self._line()
+        path = QPainterPath()
+        path.setFillRule(Qt.WindingFill)
+        path.addRoundedRect(self.label_rect().adjusted(-3, -3, 3, 3), 3, 3)
+        line = QPainterPath(a)
+        line.lineTo(b)
+        stroker = QPainterPathStroker()
+        stroker.setWidth(10.0)
+        path.addPath(stroker.createStroke(line))
+        return path
+
+    def paint(self, painter, option, widget=None):
+        color = self.color
+        pen = QPen(color)
+        pen.setWidthF(1.1)
+        painter.setPen(pen)
+        painter.setBrush(Qt.NoBrush)
+
+        # Witness lines, from each node out to the baseline. They start clear
+        # of the node rather than on it, the way the length ticks do, so that
+        # a badge or an arrowhead at the node is not drawn through.
+        ends = self._line()
+        for node, end in zip((self.frm, QPointF(0.0, 0.0)), ends):
+            dx, dy = end.x() - node.x(), end.y() - node.y()
+            n = math.hypot(dx, dy)
+            if n < TICK_GAP_PX + TICK_OVER_PX:
+                continue
+            ux, uy = dx / n, dy / n
+            painter.drawLine(
+                QPointF(node.x() + ux * TICK_GAP_PX, node.y() + uy * TICK_GAP_PX),
+                QPointF(end.x() + ux * TICK_OVER_PX, end.y() + uy * TICK_OVER_PX))
+
+        t0, t1, cut = self._span()
+        lo, hi = min(t0, t1), max(t0, t1)
+        short = self._crowded()
+        if short:
+            # nothing to measure between the heads, so give them a stub to
+            # stand on outside instead, pointing in at what they enclose
+            painter.drawLine(self._point(lo - STUB_PX), self._point(hi + STUB_PX))
+        else:
+            # the label interrupts the line, as a drawing breaks it for text
+            for a, b in _runs(lo, hi, *cut):
+                painter.drawLine(self._point(a), self._point(b))
+
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QBrush(color))
+        if short:
+            _arrow_head(painter, self._point(lo), self._point(lo - STUB_PX))
+            _arrow_head(painter, self._point(hi), self._point(hi + STUB_PX))
+        else:
+            _arrow_head(painter, self._point(lo), self._point(hi))
+            _arrow_head(painter, self._point(hi), self._point(lo))
+
+        painter.setFont(self._font())
+        painter.setPen(QPen(color))
+        painter.setBrush(Qt.NoBrush)
+        painter.drawText(self.label_rect(), Qt.AlignCenter, self.label)
+
+
+def _profile_box(model, px):
+    """The profile's bounding box in MODEL units, the curve included.
+
+    Node positions alone would miss the bulge of a strongly bent segment, and
+    a baseline laid out from them could then end up crossing the profile.
+    """
+    _, lengths = _node_positions(model)
+    x, y, _ = sample_between(model, 0.0, lengths[-1], px)
+    if x is None:
+        return None
+    return float(x.min()), float(y.min()), float(x.max()), float(y.max())
+
+
+def _outside_reach(items, bounds, px):
+    """How far past each side of the profile box some marks reach, in pixels.
+
+    Length dimensions occupy a band just outside the curve, and whichever side
+    that lands on is a side where a baseline would otherwise go. Measuring
+    them is better than guessing a gap big enough for the worst case: it
+    leaves no dead space when they are stacked only one deep.
+
+    Returns (above, below, left, right), each at least zero.
+    """
+    low_x, low_y, high_x, high_y = bounds
+    reach = [0.0, 0.0, 0.0, 0.0]
+    for _, item in items:
+        box = item.boundingRect()
+        at_x, at_y = item.pos().x(), item.pos().y()
+        reach[0] = max(reach[0], (at_y - high_y) / px - box.top())
+        reach[1] = max(reach[1], box.bottom() - (at_y - low_y) / px)
+        reach[2] = max(reach[2], (low_x - at_x) / px - box.left())
+        reach[3] = max(reach[3], box.right() - (high_x - at_x) / px)
+    return reach
+
+
+def position_items(model, px=1.0, clear_of=()):
+    """Cartesian dimensions, one per x or y constraint.
+
+    The two axes are packed into separate stacks: an x dimension only has to
+    keep out of the way of other x dimensions, since the y ones are off beside
+    the profile rather than underneath it.
+    """
+    try:
+        plans = plan(model.start, model.segments)
+    except Exception:
+        return []
+    if not model.solved:
+        return []
+    box = _profile_box(model, px)
+    if box is None:
+        return []
+    low_x, low_y, high_x, high_y = box
+    above, below, left, right = _outside_reach(clear_of, box, px)
+    positions, _ = _node_positions(model)
+
+    found = {"x": [], "y": []}
+    for i, lowered in enumerate(plans):
+        if i >= len(model.solved):
+            break
+        for slot, low in enumerate(lowered):
+            if low.quantity in found:
+                found[low.quantity].append((i, slot, low))
+
+    out = []
+    for axis, entries in found.items():
+        k = 0 if axis == "x" else 1
+        spans = []
+        for _, _, low in entries:
+            a, b = positions[low.ref_node], positions[low.at_node]
+            spans.append((min(a[k], b[k]), max(a[k], b[k])))
+        for (i, slot, low), level in zip(entries, _pack_levels(spans)):
+            a, b = positions[low.ref_node], positions[low.at_node]
+            if axis == "x":
+                edge = high_y if X_SIDE > 0 else low_y
+                step = BASE_GAP_PX + (above if X_SIDE > 0 else below)
+                base = ((b[1] - edge) / px
+                        - X_SIDE * (step + level * BASE_STEP_PX))
+            else:
+                edge = high_x if Y_SIDE > 0 else low_x
+                step = BASE_GAP_PX + (right if Y_SIDE > 0 else left)
+                base = ((edge - b[0]) / px
+                        + Y_SIDE * (step + level * BASE_STEP_PX))
+            constraint = model.segments[i].constraints[slot]
+            stored = None if callable(constraint.value) else float(constraint.value)
+            item = PositionItem(axis,
+                                QPointF((a[0] - b[0]) / px, -(a[1] - b[1]) / px),
+                                base, b[k] - a[k], i, slot, stored)
+            item.setPos(*b)
             out.append((i, item))
     return out
