@@ -256,6 +256,19 @@ class ProfileModel:
                                   self.solved), ref)
         return self._commit(self._with_constraints(i, cons), "quantity")
 
+    def swappable(self, i, slot):
+        """What this slot could measure instead, its own quantity included.
+
+        Swapping does not change how many things are said about the segment,
+        so the type stays put and the choice is what that type allows, less
+        whatever the other slots already say. Sorted by name, because this is
+        a list to pick from rather than an order of preference -- unlike
+        addable(), where the first entry is the one that would be chosen.
+        """
+        seg = self.segments[i]
+        taken = {c.quantity for k, c in enumerate(seg.constraints) if k != slot}
+        return [q for q in sorted(ALLOWED[seg.kind]) if q not in taken]
+
     def set_radius_mode(self, i, slot, continuous):
         """Switch a radius slot between an absolute value and continuity.
 

@@ -862,11 +862,26 @@ class EditorWindow(QMainWindow):
         index = item.segment if mark else getattr(item, "index", None)
 
         if mark:
-            quantity = self.model.segments[index].constraints[item.slot].quantity
-            act = menu.addAction(f"Delete dimension \u2018{quantity}\u2019")
-            act.triggered.connect(
-                lambda *_, i=index, s=item.slot: self._delete_constraint(i, s))
             con = self.model.segments[index].constraints[item.slot]
+            quantity = con.quantity
+
+            # the same list the panel's dropdown offers, in the same order:
+            # one slot, swapped to measure something else
+            swaps = self.model.swappable(index, item.slot)
+            if len(swaps) > 1:
+                change = menu.addMenu("Change dimension")
+                for option in swaps:
+                    act = change.addAction(option)
+                    act.setCheckable(True)
+                    act.setChecked(option == quantity)
+                    if option != quantity:
+                        act.triggered.connect(
+                            lambda *_, i=index, s=item.slot, q=option:
+                            self._set_quantity(i, s, q))
+            else:
+                # everything else this type allows is already spoken for
+                only = menu.addAction("Change dimension")
+                only.setEnabled(False)
             if con.quantity in RADIUS_QUANTITIES:
                 # a tick rather than two entries: it is one slot in one of two
                 # states, and the tick says which without being read
@@ -881,6 +896,14 @@ class EditorWindow(QMainWindow):
                     lambda on, i=index, s=item.slot:
                     self._set_radius_mode(i, s, on))
             menu.addSeparator()
+            # no name needed, as with "Delete segment": the mark you
+            # right-clicked is the one the entry is about, and it is selected
+            act = menu.addAction("Delete dimension")
+            act.triggered.connect(
+                lambda *_, i=index, s=item.slot: self._delete_constraint(i, s))
+            # and nothing about the segment: the segment has its own menu, a
+            # right-click away on the curve itself
+            return menu
 
         if index is None:
             at = len(self.model.segments)
@@ -890,9 +913,9 @@ class EditorWindow(QMainWindow):
             options = self.model.addable(index)
             if options:
                 add = menu.addMenu("Add dimension")
-                for quantity in options:
-                    add.addAction(quantity).triggered.connect(
-                        lambda *_, i=index, q=quantity:
+                for option in options:
+                    add.addAction(option).triggered.connect(
+                        lambda *_, i=index, q=option:
                         self._add_constraint(i, q))
             else:
                 # a spiral says all three things already: show why it is grey
@@ -1170,6 +1193,20 @@ class EditorWindow(QMainWindow):
             return
         self._set_radius_mode(drag["segment"], drag["slot"],
                               drag["to_continuous"])
+
+    def _set_quantity(self, i, slot, quantity):
+        """Swap what a slot measures. The geometry stays, the value is retaken
+        against it, so this never moves the profile."""
+        was = self.model.segments[i].constraints[slot].quantity
+        message = self.model.set_quantity(i, slot, quantity)
+        if message:
+            self.hint.setText(message)
+            return
+        con = self.model.segments[i].constraints[slot]
+        reads = ("continuous" if is_continuous(con, i)
+                 else "f(...)" if callable(con.value)
+                 else f"{float(con.value):.4g}")
+        self.hint.setText(f"{was} is now {quantity} = {reads}")
 
     def _set_radius_mode(self, i, slot, continuous):
         """Switch a radius slot, and say which way it went and what it cost."""

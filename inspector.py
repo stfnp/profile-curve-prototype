@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (QComboBox, QGridLayout, QLabel, QLineEdit,
                                QPushButton,
                                QSizePolicy, QWidget)
 
-from constraints import (ALLOWED, CONTINUABLE, KIND_OF_COUNT, QUANTITIES,
+from constraints import (CONTINUABLE, KIND_OF_COUNT, QUANTITIES,
                          RADIUS_QUANTITIES, measure)
 
 UNITS = {"angle": "deg", "length": "", "x": "", "y": "",
@@ -115,15 +115,15 @@ class SegmentInspector(QWidget):
 
         # No caption: the type is in the list above, and here it would only
         # repeat what the number of rows already shows.
-        used = {c.quantity for c in seg.constraints}
         for slot, con in enumerate(seg.constraints):
             row = slot
             self.grid.addWidget(QLabel(f"{slot + 1}"), row, 0)
 
             quantity = QComboBox()
-            for q in sorted(ALLOWED[seg.kind]):
-                if q == con.quantity or q not in used:    # no duplicates
-                    quantity.addItem(q, q)
+            # the same list the canvas's "Change dimension" offers, from the
+            # same place, so the two cannot drift apart
+            for q in self.model.swappable(i, slot):
+                quantity.addItem(q, q)
             quantity.setCurrentText(con.quantity)
             quantity.currentIndexChanged.connect(
                 lambda _, i=i, s=slot, w=quantity: self._apply(
