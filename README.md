@@ -16,11 +16,20 @@ The type is shown in the table and the panel so you can see what you have.
 Adding says more about a shape that already exists, so it never moves;
 removing frees something up, so it can.
 
-Constraints are written as `quantity = value [reference]`. The reference is
-the start of the profile, the node the segment begins at, or any earlier node
-by index -- and because an index is a position rather than an identity,
-inserting and deleting renumber the stored ones so they go on meaning the
-node they always meant. The editor draws every constraint on the canvas the
+Constraints are written as `quantity = value [reference]`, where the
+reference is always an earlier node by index -- node 0 being the datum the
+whole profile hangs off, and node *i* being where segment *i* begins. Because
+an index is a position rather than an identity, inserting and deleting
+renumber the stored ones.
+
+Deleting a segment merges its two nodes into one -- the node it ended at
+goes, the node it began at stays -- so every reference above that point drops
+by one, and the merge is just the first step of the same shift. Values are
+left alone, which keeps the relationship a constraint states even though the
+shape moves.
+
+Inserting is still open: it splits one node into two, and a reference to the
+old node could mean either of them. What it does today is pinned by a test. The editor draws every constraint on the canvas the
 way a technical drawing would, and most of them can be dragged.
 
 | file | what it holds |

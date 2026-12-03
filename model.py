@@ -23,8 +23,8 @@ from dataclasses import replace
 
 import numpy as np
 
-from constraints import (ALLOWED, CONTINUABLE, DOF, KIND_OF_COUNT, PREV,
-                         RADIUS_QUANTITIES, START, Constraint, Segment, State,
+from constraints import (ALLOWED, CONTINUABLE, DOF, KIND_OF_COUNT,
+                         RADIUS_QUANTITIES, Constraint, Segment, State,
                          compile_segments, is_continuous, measure,
                          solve_profile, to_radius)
 from profile import MAX_TURN_DEG, SegmentError, solve_segment
@@ -53,8 +53,10 @@ DEFAULT_LENGTH = 20.0        # for the very first segment, in model units
 def _node_reference(constraint):
     """The node index a constraint names outright, or None.
 
-    START and PREV are not node indices: they are a datum and a relative, and
-    neither moves when the profile is edited, so neither needs renumbering.
+    Every reference is one now, so this is simply the stored value -- kept as
+    a function because what a reference to a segment's own start node should
+    do on an insert is still an open question, and this is where the answer
+    will go.
     """
     ref = constraint.reference
     if isinstance(ref, int) and not isinstance(ref, bool):
@@ -164,48 +166,47 @@ class ProfileModel:
         return self.insert(len(self.segments), segment)
 
     def delete(self, index):
-        """Remove a segment.
+        """Remove a segment, and move every reference to where it now belongs.
 
-        A reference is a node INDEX, so removing a segment moves most of them:
-        every node past the one that disappears shifts down by one, and a
-        constraint still has to mean the node it meant before. The one that
-        cannot is a reference to the vanishing node itself -- the end of the
-        segment being deleted -- and that is frozen instead: rewritten against
-        START with the value it holds right now, which keeps what it meant
-        rather than breaking.
+        Deleting MERGES the segment's two nodes into one: the node it ended at
+        is gone, the node it began at stays, and the segment that used to
+        follow now begins there. So anything pointing at the end node moves to
+        the start node, and everything past the pair shifts down by one.
 
-        PREV needs nothing either way. It is relative, so after the removal it
-        simply means "continuous with whatever is in front of me now".
+        Both of those are the same sum -- a reference above node `index` drops
+        by one -- because the end node is node index + 1 and the start node is
+        node index. The merge is not a special case, it is the first step of
+        the shift.
+
+        VALUES are left alone. A constraint states a relationship, and keeping
+        the relationship is the point even though the shape moves: a radius of
+        0 at the node a segment begins at still says "no jump where I begin"
+        once that is a different node, where re-measuring it against the new
+        node would hold the old shape and quietly stop being continuity.
         """
         if not 0 <= index < len(self.segments):
             return "nothing to delete"
         gone = index + 1                 # the node that will not exist
-        candidate, frozen = [], []
+        candidate, merged = [], []
         for i, seg in enumerate(self.segments):
             if i == index:
                 continue
             cons = list(seg.constraints)
             for slot, con in enumerate(cons):
                 node = _node_reference(con)
-                if node is None:
-                    continue
+                if node is None or node <= index:
+                    continue             # node 0 .. index are where they were
+                cons[slot] = replace(con, reference=node - 1)
                 if node == gone:
-                    cons[slot] = Constraint(
-                        con.quantity,
-                        measure(con.quantity, START, i, self.segments,
-                                self.start, self.solved),
-                        START)
                     # i - 1: its index once this one is gone, which is the
                     # number the user will be looking at
-                    frozen.append(f"segment {i - 1}.{con.quantity}")
-                elif node > gone:
-                    cons[slot] = replace(con, reference=node - 1)
+                    merged.append(f"segment {i - 1}.{con.quantity}")
             candidate.append(replace(seg, constraints=cons))
 
         message = self._commit(candidate, "delete")
-        if message is None and frozen:
-            self.note = (f"froze {len(frozen)} constraint(s) that referenced "
-                         f"node {gone}: {', '.join(frozen)}")
+        if message is None and merged:
+            self.note = (f"moved {len(merged)} reference(s) from node {gone} "
+                         f"to node {index}: {', '.join(merged)}")
         return message
 
     def _with_segment(self, i, seg):
@@ -225,12 +226,12 @@ class ProfileModel:
         """Swap what the slot measures, keeping the geometry where it is."""
         cons = list(self.segments[i].constraints)
         old = cons[slot]
-        if quantity in CONTINUABLE and is_continuous(old):
-            cons[slot] = Constraint(quantity, 0.0, PREV)     # stay continuous
+        if quantity in CONTINUABLE and is_continuous(old, i):
+            cons[slot] = Constraint(quantity, 0.0, i)        # stay continuous
         else:
             # any radius that is not continuous is absolute; other quantities
             # keep whatever node they were measured against
-            ref = START if quantity in RADIUS_QUANTITIES else old.reference
+            ref = 0 if quantity in RADIUS_QUANTITIES else old.reference
             cons[slot] = Constraint(
                 quantity, measure(quantity, ref, i, self.segments, self.start,
                                   self.solved), ref)
@@ -249,11 +250,11 @@ class ProfileModel:
             return (f"{quantity} cannot be continuous -- continuity at that node "
                     "belongs to the next segment")
         if continuous:
-            cons[slot] = Constraint(quantity, 0.0, PREV)
+            cons[slot] = Constraint(quantity, 0.0, i)
         else:
             cons[slot] = Constraint(
-                quantity, measure(quantity, START, i, self.segments, self.start,
-                                  self.solved), START)
+                quantity, measure(quantity, 0, i, self.segments, self.start,
+                                  self.solved), 0)
         return self._commit(self._with_constraints(i, cons), "radius mode")
 
     def set_reference(self, i, slot, reference):
@@ -267,17 +268,13 @@ class ProfileModel:
     def set_reference_to_node(self, i, slot, node):
         """Point a slot at a node of the profile, by index.
 
-        The three reference forms come out of one gesture: node 0 is START,
-        the segment's own start node is PREV, and anything between is that
-        node's index outright. The first two are kept rather than written as
-        indices because they mean more than a position -- node 0 is the datum
-        and PREV is relative -- and because an edit elsewhere leaves them
-        alone.
+        The node's index outright, whichever node it is -- including the one
+        the segment itself begins at.
         """
         if not 0 <= node <= i:
             return "a constraint can only look back"
         segments = list(self.segments)
-        reference = START if node == 0 else PREV if node == i else node
+        reference = node
 
         cons = list(segments[i].constraints)
         quantity = cons[slot].quantity
@@ -324,7 +321,7 @@ class ProfileModel:
         reading at all is dropped -- an angle cannot survive on a line.
         """
         seg = self.segments[i]
-        was_continuous = any(is_continuous(c) for c in seg.constraints)
+        was_continuous = any(is_continuous(c, i) for c in seg.constraints)
         fitted, used = [], set()
         for con in keep:
             quantity = con.quantity
@@ -340,7 +337,7 @@ class ProfileModel:
                 break
             if q in ALLOWED[kind] and q not in used:
                 if q in CONTINUABLE and was_continuous:
-                    fitted.append(Constraint(q, 0.0, PREV))   # keep the intent
+                    fitted.append(Constraint(q, 0.0, i))     # keep the intent
                 else:
                     fitted.append(Constraint(
                         q, measure(q, None, i, self.segments, self.start,

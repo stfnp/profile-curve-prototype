@@ -73,10 +73,14 @@ def _row(key, target, theta_in):
     return None
 
 
-def free_slots(segment):
-    """Which of a segment's constraints a drag may rewrite."""
+def free_slots(segment, at):
+    """Which of a segment's constraints a drag may rewrite.
+
+    `at` is the segment's own index, which is what makes a reference count as
+    continuity: a radius measured from the node the segment begins at.
+    """
     return [k for k, c in enumerate(segment.constraints)
-            if not callable(c.value) and not is_continuous(c)]
+            if not callable(c.value) and not is_continuous(c, at)]
 
 
 def _unknowns(s):
@@ -143,7 +147,7 @@ class Drag:
             self.reason = str(e)                    # plan cannot be dragged
             return
 
-        free = free_slots(segments[i])
+        free = free_slots(segments[i], i)
         if not free:
             self.reason = ("every constraint here is continuous or computed, "
                            "so there is no number for a drag to change")

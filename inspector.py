@@ -20,8 +20,8 @@ from PySide6.QtWidgets import (QComboBox, QGridLayout, QLabel, QLineEdit,
                                QPushButton,
                                QSizePolicy, QWidget)
 
-from constraints import (ALLOWED, CONTINUABLE, KIND_OF_COUNT, PREV, QUANTITIES,
-                         RADIUS_QUANTITIES, START, measure)
+from constraints import (ALLOWED, CONTINUABLE, KIND_OF_COUNT, QUANTITIES,
+                         RADIUS_QUANTITIES, measure)
 
 UNITS = {"angle": "deg", "length": "", "x": "", "y": "",
          "radius": "radius, 0 = straight",
@@ -30,41 +30,31 @@ UNITS = {"angle": "deg", "length": "", "x": "", "y": "",
 
 
 def reference_options(segments, i):
-    """START, PREV, and every node a constraint here is allowed to look back to.
+    """Every node a constraint on segment i is allowed to look back to.
 
-    Node j is the end of segment j - 1, so the nodes in between are 1 .. i - 1;
-    node 0 is START and node i is PREV, which are offered under those names
-    because that is what they mean.
+    Node j is the end of segment j - 1, so the ones it can reach are 0 .. i --
+    the last being the node the segment itself begins at.
     """
-    out = [("START", START), ("PREV", PREV)]
-    for node in range(1, i):
-        out.append((f"node {node}", node))
-    return out
+    return [(f"node {node}", node) for node in range(i + 1)]
 
 
-def reference_of(constraint):
-    """The concrete reference a slot uses, resolving the quantity's default."""
+def reference_of(constraint, at):
+    """The node a slot measures from, resolving the quantity's default."""
     if constraint.reference is not None:
         return constraint.reference
-    return QUANTITIES[constraint.quantity][1]
+    default = QUANTITIES[constraint.quantity][1]
+    return at if not isinstance(default, int) else default
 
 
 def same_reference(a, b, at):
     """Do two references denote the same node of a constraint on segment `at`?
 
     Compared by the node they resolve to, not by how they are written. A node
-    index that happens to equal 0 or `at` says the same thing as START or PREV
-    and has to select that entry, or the list would show the wrong one.
+    They are plain node indices now, so this is just equality -- kept as a
+    function because the list still has to be matched against a slot that may
+    be leaving its reference to the quantity's default.
     """
-    return _resolved(a, at) == _resolved(b, at)
-
-
-def _resolved(ref, at):
-    if ref is START:
-        return 0
-    if ref is PREV:
-        return at
-    return ref
+    return a == b
 
 
 class SegmentInspector(QWidget):
@@ -151,7 +141,7 @@ class SegmentInspector(QWidget):
 
             radius = con.quantity in RADIUS_QUANTITIES
             continuous = (radius and con.quantity in CONTINUABLE
-                          and reference_of(con) is PREV)
+                          and reference_of(con, i) == i)
             reference = QComboBox()
             if radius and con.quantity not in CONTINUABLE:
                 # radius_end is always a number: continuity at the far node is
@@ -170,7 +160,7 @@ class SegmentInspector(QWidget):
                     lambda _, i=i, s=slot, w=reference: self._apply(
                         lambda: self.model.set_radius_mode(i, s, w.currentData())))
             else:
-                current = reference_of(con)
+                current = reference_of(con, i)
                 for text, ref in reference_options(self.model.segments, i):
                     reference.addItem(text, ref)
                     if same_reference(ref, current, i):
@@ -184,7 +174,7 @@ class SegmentInspector(QWidget):
             if continuous:
                 # nothing to type: the radius is whatever arrives. Show it, so
                 # the field still says what the geometry is, but greyed out.
-                inherited = measure(con.quantity, START, i, self.model.segments,
+                inherited = measure(con.quantity, 0, i, self.model.segments,
                                     self.model.start, self.model.solved)
                 value.setText(f"{inherited:.4g}")
                 value.setAlignment(Qt.AlignRight)

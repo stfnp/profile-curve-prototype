@@ -14,32 +14,32 @@ Nodes
     the start of segment i. Node 0 is the start State of the whole profile.
 
 References -- only three forms
-    START           node 0, the datum of the whole profile
-    PREV            this segment's own start node
+    0               node 0, the datum of the whole profile; any
+                    earlier node is written the same way
     "<name>"        the end node of the segment with that name; it must already
                     be solved, i.e. appear earlier in the chain
 
     There is no absolute frame: every quantity is a difference against its
     reference node. With the usual start State (origin, theta = 0, kappa = 0),
-    a reference of START reproduces plain absolute values -- and moving or
+    a reference of node 0 reproduces plain absolute values -- and moving or
     rotating the start State carries the whole profile with it.
 
 Quantities (default reference in brackets)
-    length            [PREV]   arc length from the reference node to the END of
-                               this segment. With PREV that is just this
-                               segment's own length; with START it is the total
+    length            [own]    arc length from the reference node to the END of
+                               this segment. From its own start node that is just this
+                               segment's own length; from node 0 it is the total
                                length of the profile so far, so a segment can be
                                told to end at a given overall length.
-    angle             [START]  tangent angle. With PREV this is the turn.
-    x, y              [START]  coordinates, in world axes.
-    radius            [START]  an arc's radius. The curvature is its inverse,
+    angle             [0]      tangent angle. From its own start node, the turn.
+    x, y              [0]      coordinates, in world axes.
+    radius            [0]      an arc's radius. The curvature is its inverse,
                                with radius 0 meaning straight rather than
                                infinitely tight.
-    radius_end        [START]  a spiral's radius at its END node.
-    radius_start      [START]  a spiral's radius at its START node, on this
-                               segment's side of it. Against PREV it is therefore
+    radius_end        [0]      a spiral's radius at its END node.
+    radius_start      [0]      a spiral's radius at its start node, on this
+                               segment's side of it. Against its own start node it is therefore
                                the jump at that node, so C("radius_start", 0.0,
-                               PREV) means "same radius arriving and leaving" --
+                               its own start node) means "same radius arriving and leaving" --
                                that is, stay G2.
 
 Degrees of freedom -- a segment takes exactly as many constraints as it has
@@ -48,7 +48,7 @@ Degrees of freedom -- a segment takes exactly as many constraints as it has
 Values
     A value is a number, or a callable f(solved) -> float receiving the segments
     solved so far. The reference offset is applied on top of whatever it returns,
-    so C("y", f, START) with the usual datum is the raw escape hatch.
+    so C("y", f, 0) with the usual datum is the raw escape hatch.
 """
 
 from dataclasses import dataclass, field
@@ -70,8 +70,11 @@ class _Ref:
         return self.label
 
 
-START = _Ref("START")
-PREV = _Ref("PREV")
+# Not a reference anyone writes or picks: only the DEFAULT for `length`, so
+# that a bare Constraint("length", 12) still says "this segment is 12 long"
+# rather than "the profile is 12 long by the time it ends". Lowering turns it
+# into the segment's own start node and it is never stored.
+_OWN = _Ref("own start node")
 
 Value = Union[float, Callable]
 
@@ -92,31 +95,36 @@ def to_curvature(radius):
 
 
 QUANTITIES = {
-    "length":        ("length",      PREV),
-    "angle":         ("angle",       START),
-    "x":             ("x",           START),
-    "y":             ("y",           START),
-    "radius":        ("kappa",       START),   # arc: one radius throughout
-    "radius_start":  ("kappa_start", START),   # spiral: at its start node
-    "radius_end":    ("kappa",       START),   # spiral: at its end node
+    "length":        ("length",      _OWN),
+    "angle":         ("angle",       0),
+    "x":             ("x",           0),
+    "y":             ("y",           0),
+    "radius":        ("kappa",       0),       # arc: one radius throughout
+    "radius_start":  ("kappa_start", 0),       # spiral: at its start node
+    "radius_end":    ("kappa",       0),       # spiral: at its end node
 }
 
 # The radius family. In the UI these take only two forms -- an absolute value,
-# or continuity with the previous segment (value 0 against PREV) -- although the
-# model itself would accept any reference.
+# or continuity with the previous segment (value 0 at the segment's own start
+# node) -- although the model itself would accept any reference.
 RADIUS_QUANTITIES = ("radius", "radius_start", "radius_end")
 
-# Only these can be continuous. PREV is the segment's OWN start node, so a
-# continuous slot there means "no jump where I begin" -- real G2 with whatever
-# came before. radius_end sits at the far node, where continuity is the next
-# segment's business, not this one's.
+# Only these can be continuous. A continuous slot is one measured from the
+# segment's OWN start node, which says "no jump where I begin" -- real G2 with
+# whatever came before. radius_end sits at the far node, where continuity is
+# the next segment's business, not this one's.
 CONTINUABLE = ("radius", "radius_start")
 
 
-def is_continuous(constraint):
-    """A radius slot tied to the previous segment rather than to a number."""
+def is_continuous(constraint, at):
+    """A radius slot tied to the previous segment rather than to a number.
+
+    `at` is the index of the segment holding it, because that is what makes a
+    node index mean "where I begin": for a constraint on segment i it is node
+    i, and nothing about the constraint alone can say so.
+    """
     return (constraint.quantity in CONTINUABLE
-            and constraint.reference is PREV
+            and constraint.reference == at
             and not callable(constraint.value)
             and float(constraint.value) == 0.0)
 
@@ -192,15 +200,16 @@ def _node_s(solved, q):
 def _node_index(ref, i, quantity):
     """Which node does `ref` denote, for the segment at index i?
 
-    START and PREV stay as they are because they mean different things: node 0
-    never moves, while PREV is relative and has to be, since it means "the
-    node I start at" wherever the segment ends up. Anything else is a node
-    index outright. Those do move when the profile is edited, so inserting and
-    deleting renumber them -- see ProfileModel.
+    Almost always a plain node index. Node 0, the datum the whole profile
+    hangs off, is written 0 like any other; it never moves, so it needs no
+    name of its own.
+
+    Indices move when the profile is edited, so inserting and deleting
+    renumber them -- see ProfileModel. What a reference to a segment's own
+    start node should do when something is inserted directly in front of it
+    is still open; today it stays on the node it names.
     """
-    if ref is START:
-        return 0
-    if ref is PREV:
+    if ref is _OWN:                 # the default for `length`, never stored
         return i
     if isinstance(ref, int) and not isinstance(ref, bool):
         if not 0 <= ref <= i:
@@ -208,8 +217,8 @@ def _node_index(ref, i, quantity):
                                   "not solved yet -- a constraint can only look "
                                   f"back, so at most node {i} here")
         return ref
-    raise ProfileError(i, f"{quantity!r} has reference {ref!r}; use START, PREV "
-                          "or the index of an earlier node")
+    raise ProfileError(i, f"{quantity!r} has reference {ref!r}; use the index "
+                          "of an earlier node")
 
 
 @dataclass
@@ -220,7 +229,7 @@ class Lowered:
     key: str                 # the solver's own constraint key
     value: Value             # as declared: a number or f(solved) -> float
     ref_node: int            # node index the quantity is measured against
-    ref_label: str           # "START", "PREV" or the node index
+    ref_label: str           # the node index
     at_node: int             # node the quantity belongs to
     fn: Callable             # f(solved) -> the value the solver wants
 
@@ -256,7 +265,7 @@ def _lower(con, i, start):
         fn = lambda h: val(h) + _node_state(h, q, start).y
     else:
         # radius / radius_start: the value is a difference of RADII, so that
-        # radius_start = 0 against PREV still says "same radius arriving and
+        # radius_start = 0 at its own start node still says "same radius arriving and
         # leaving", which is exactly G2
         fn = lambda h: to_curvature(
             to_radius(_node_state(h, q, start).kappa) + val(h))
@@ -307,7 +316,7 @@ def measure(quantity, reference, i, segments, start, solved):
     Re-seeding a slot with this when its quantity or reference is changed makes
     the swap shape-preserving: the other constraints are untouched and the system
     is square, so the shape in front of the user is still a solution. It is also
-    the "freeze" operation -- moving a constraint from a named node to START with
+    the "freeze" operation -- moving a constraint onto node 0 with
     this value keeps the geometry and drops the dependency.
     """
     if quantity not in QUANTITIES:

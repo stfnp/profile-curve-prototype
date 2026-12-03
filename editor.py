@@ -37,7 +37,7 @@ from PySide6.QtWidgets import (QApplication, QGraphicsEllipseItem, QGraphicsItem
                                QTableWidgetItem, QVBoxLayout, QWidget)
 
 import crashlog
-from constraints import PREV, START, Constraint, Segment
+from constraints import Constraint, Segment
 from dimensions import (AngleItem, AnnotationItem, ContinuityItem,
                         PositionItem, annotation_items, span_geometry)
 from shaping import grab_point
@@ -833,8 +833,6 @@ class EditorWindow(QMainWindow):
 
     def _reference_name(self, i, node):
         """How a node reads as a reference, in a sentence."""
-        if node == 0:
-            return "the start"
         if node == i:
             return "the previous node"
         return f"node {node}"
@@ -1261,24 +1259,25 @@ class EditorWindow(QMainWindow):
 
 
 DEMO = [
-    # 0: the fade
+    # 0: the fade. 'length' needs no reference: on its own it means this
+    # segment's own length
     Segment([Constraint("length", 12.0)]),
-    # how far out the working section reaches, in world x
-    Segment([Constraint("radius_start", 0.0, PREV),
+    # 1: continuous where it begins (radius 0 at node 1), and reaching out to
+    # x = 38 in world coordinates
+    Segment([Constraint("radius_start", 0.0, 1),
              Constraint("radius_end", 45.0),
              Constraint("x", 38.0)]),
-    # an angle against a named node a segment back
-    Segment([Constraint("radius", 0.0, PREV),
-             Constraint("angle", 20.0, PREV)]),
-    # an absolute heading: an angle against the start
-    Segment([Constraint("radius_start", 0.0, PREV),
+    # 2: an arc, turning 20 degrees from where it begins
+    Segment([Constraint("radius", 0.0, 2),
+             Constraint("angle", 20.0, 2)]),
+    # 3: measured from node 2, a node it neither begins at nor the datum --
+    # the kind of reference the tangent drag is for
+    Segment([Constraint("radius_start", 0.0, 3),
              Constraint("radius_end", -60.0),
-             # measured from node 2, which is neither the start nor the
-             # node this segment begins at: the reference a drag is for
              Constraint("angle", 25.0, 2)]),
     # an overall length and a tip height, which between them fix the tip and
     # leave the radius to fall out of them
-    Segment([Constraint("length", 100.0, START),
+    Segment([Constraint("length", 100.0, 0),
              Constraint("y", 44.0)]),
 ]
 

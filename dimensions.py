@@ -25,7 +25,7 @@ radius_end belong to its two ends and are drawn there.
 
 The label is the radius the geometry actually HAS at that point, not the number
 in the constraint. Those differ whenever a constraint is relative: the usual G2
-slot reads radius_start = 0 [PREV], and 0 there means "same as arriving", not
+slot reads radius_start = 0 at its own start node, and 0 there means "same as arriving", not
 "straight". A drawing should state the geometry.
 
 Items are positioned in model coordinates but painted in PIXELS: they carry
@@ -455,7 +455,7 @@ def radius_items(model, px=1.0):
                              solved.k0, solved.k1, solved.L, node)[3]
             radius = to_radius(float(kappa[0]))
 
-            if is_continuous(con):
+            if is_continuous(con, i):
                 # a relation at the node, not a measurement of this segment, so
                 # it belongs where the two segments meet -- the start node --
                 # and on the outside of the bend, clear of any radius arrow
@@ -584,7 +584,7 @@ def length_items(model, px=1.0):
     """Arc-length dimensions, for any reference node.
 
     A length is a span along the curve from its reference node to the end of
-    its segment; against PREV that is just the segment, against START it runs
+    its segment; from its own start node that is just the segment, from node 0 it runs
     over everything so far. The dimension line follows the curve either way,
     offset outwards, and overlapping spans are stacked so a long one does not
     sit on top of the short ones underneath it.
