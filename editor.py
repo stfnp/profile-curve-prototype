@@ -592,6 +592,17 @@ class EditorWindow(QMainWindow):
             shortcut.setContext(Qt.WidgetWithChildrenShortcut)
             shortcut.activated.connect(self._delete)
 
+        # Undo and redo reach further: they are about the document, so they
+        # work wherever the window has focus. Ctrl+Shift+Z as well as the
+        # platform's own redo key, since both are in common use. A value box
+        # open on the canvas gets them first -- see _undo
+        for keys, action in ((QKeySequence.Undo, self._undo),
+                             (QKeySequence.Redo, self._redo),
+                             (QKeySequence("Ctrl+Shift+Z"), self._redo)):
+            shortcut = QShortcut(keys, self)
+            shortcut.setContext(Qt.WindowShortcut)
+            shortcut.activated.connect(action)
+
         self.view.fit()
         self.refresh()
 
@@ -629,8 +640,12 @@ class EditorWindow(QMainWindow):
         self.add_button.clicked.connect(
             lambda: self._insert_at(len(self.model.segments)))
         self.undo_button = QPushButton("Undo", box)
+        self.undo_button.setToolTip(
+            f"Undo ({QKeySequence(QKeySequence.Undo).toString()})")
         self.undo_button.clicked.connect(self._undo)
         self.redo_button = QPushButton("Redo", box)
+        self.redo_button.setToolTip(
+            f"Redo ({QKeySequence(QKeySequence.Redo).toString()})")
         self.redo_button.clicked.connect(self._redo)
         self.delete_button = QPushButton("Delete", box)
         self.delete_button.clicked.connect(self._delete)
@@ -703,10 +718,30 @@ class EditorWindow(QMainWindow):
         if self.model.segments:                 # keep a neighbour selected
             self.table.selectRow(min(i, len(self.model.segments) - 1))
 
+    def _typing(self, undo=True):
+        """Hand the keystroke to a value box if one is open.
+
+        The inline editor sits on the canvas and the shortcut would otherwise
+        take Ctrl+Z out from under someone midway through typing a number.
+        The panel's fields are QLineEdits too, but they keep their own undo
+        because a shortcut on this window does not outrank a focused widget
+        for a key the widget itself handles -- only the canvas box, which is
+        a child of the view, needs saying.
+        """
+        box = self._editor
+        if box is None or not box.hasFocus():
+            return False
+        box.undo() if undo else box.redo()
+        return True
+
     def _undo(self):
+        if self._typing():
+            return
         self.hint.setText("undone" if self.model.undo() else "nothing to undo")
 
     def _redo(self):
+        if self._typing(undo=False):
+            return
         self.hint.setText("redone" if self.model.redo() else "nothing to redo")
 
     # ---- dragging a dimension's reference end -----------------------------
