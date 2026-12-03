@@ -44,7 +44,8 @@ from PySide6.QtGui import (QBrush, QColor, QFont, QFontMetricsF,
                            QPolygonF)
 from PySide6.QtWidgets import QGraphicsItem
 
-from constraints import (RADIUS_QUANTITIES, is_continuous, plan, to_radius)
+from constraints import (CONTINUABLE, RADIUS_QUANTITIES, is_continuous, plan,
+                         to_radius)
 from profile import evaluate
 
 INSET_PX = 26.0           # how far INTO its own segment an end dimension sits
@@ -59,6 +60,7 @@ LEVEL_STEP_PX = 22.0      # how much further out each stacked span sits
 TICK_GAP_PX = 8.0         # the usual small gap between feature and witness line
 TICK_OVER_PX = 4.0        # and reach this far past the dimension line
 LINE_GRAB_PX = 7.0        # how wide a draggable line is to grab, in pixels
+HANDLE_STOP_PX = 16.0     # ... and how far short of the curve a radius arrow stops
 BADGE_PX = 16.0           # how far off the curve the continuity badge sits
 BADGE_R = 8.0             # half its hit area
 NORMAL = QColor("#5b6472")
@@ -319,6 +321,27 @@ class ContinuityItem(AnnotationItem):
         path.addEllipse(self.badge_rect().adjusted(-2, -2, 2, 2))
         return path
 
+    def grab_at(self, local):
+        """The whole badge drags.
+
+        It sits ON the node it joins, so pulling it off that node is the
+        gesture that says "stop taking the radius from there" -- the same
+        reading as dragging a reference, run the other way.
+        """
+        return "mode" if self.shape().contains(local) else None
+
+    def grab_reach(self):
+        return 2 * BADGE_R        # a badge, so it beats any line it sits on
+
+    @property
+    def noun(self):
+        return "continuity"
+
+    def hoverMoveEvent(self, event):
+        self.setCursor(Qt.OpenHandCursor if self.grab_at(event.pos())
+                       else Qt.ArrowCursor)
+        super().hoverMoveEvent(event)
+
     def paint(self, painter, option, widget=None):
         self.draw_picked(painter)
         font = QFont()
@@ -335,19 +358,70 @@ class RadiusItem(AnnotationItem):
 
     category = "radius"
 
-    def __init__(self, angle, radius, segment, slot, value, editable):
+    def __init__(self, angle, radius, segment, slot, value, editable,
+                 continuable=False):
         super().__init__(segment, slot, editable)
         self.angle = angle        # model-space direction from the curve inwards
         self.radius = radius      # what the geometry has here, for the label
         self.value = value        # what the constraint stores, for the edit box
+        # whether this slot COULD be continuous: a radius at the far end of a
+        # segment never can, because the join there is the next segment's to
+        # ask for
+        self.continuable = continuable
         if editable:
             self.setCursor(Qt.IBeamCursor)
+
+    def arrow_path(self):
+        """The part of the dimension line the mouse can take hold of.
+
+        Not the whole arrow: its head sits ON the curve, and the curve there
+        is the handle for reshaping the segment. The grab stops short of the
+        head so that gesture keeps its own ground, which still leaves most of
+        a 46-pixel arrow to grab.
+        """
+        (ux, uy), tail, _ = self.geometry()
+        path = QPainterPath(tail)
+        path.lineTo(ux * HANDLE_STOP_PX, uy * HANDLE_STOP_PX)
+        return path
+
+    def grab_at(self, local):
+        """The arrow drags, the label does not.
+
+        Dragging the arrow onto the node the segment begins at hands the
+        radius over to whatever arrives there. The label stays a text target,
+        because double-clicking it is how a number gets typed -- the same
+        split as a length dimension, where the witness tick drags and the
+        number is edited.
+        """
+        if not self.continuable:
+            return None
+        stroker = QPainterPathStroker()
+        stroker.setWidth(2 * LINE_GRAB_PX)
+        if stroker.createStroke(self.arrow_path()).contains(local):
+            return "mode"
+        return None
+
+    def grab_reach(self):
+        return ARROW_PX
 
     @property
     def label(self):
         # the arrow already says which side the centre is on, so the number is
         # unsigned, as on a drawing
         return f"R{abs(self.radius):.4g}"
+
+    @property
+    def noun(self):
+        return "radius"
+
+    def hoverMoveEvent(self, event):
+        if self.grab_at(event.pos()):
+            self.setCursor(Qt.OpenHandCursor)
+        elif self.editable:
+            self.setCursor(Qt.IBeamCursor)
+        else:
+            self.unsetCursor()
+        super().hoverMoveEvent(event)
 
     # ---- geometry, shared by painting and hit testing ---------------------
 
@@ -482,7 +556,8 @@ def radius_items(model, px=1.0):
             side = -math.pi / 2 if radius < 0.0 else math.pi / 2
             stored = None if callable(con.value) else float(con.value)
             item = RadiusItem(float(theta[0]) + side, radius, i, slot, stored,
-                              editable=stored is not None)
+                              editable=stored is not None,
+                              continuable=con.quantity in CONTINUABLE)
             item.setPos(float(x[0]), float(y[0]))
             out.append((i, item))
     return out

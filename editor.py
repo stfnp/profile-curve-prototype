@@ -37,9 +37,11 @@ from PySide6.QtWidgets import (QApplication, QGraphicsEllipseItem, QGraphicsItem
                                QTableWidgetItem, QVBoxLayout, QWidget)
 
 import crashlog
-from constraints import Constraint, Segment
+from constraints import (CONTINUABLE, RADIUS_QUANTITIES, Constraint, Segment,
+                         is_continuous)
 from dimensions import (AngleItem, AnnotationItem, ContinuityItem,
-                        PositionItem, annotation_items, span_geometry)
+                        PositionItem, RadiusItem, annotation_items,
+                        span_geometry)
 from shaping import grab_point
 from inspector import SegmentInspector
 from model import ProfileModel
@@ -66,6 +68,7 @@ PLUS_AHEAD_PX = 26.0      # how far past the tip the "+" sits, along the tangent
 BAND_PX = 3.0             # miss by more than this and the drag says so
 GRAB_ENDS = 0.2           # a segment is grabbed no nearer its start than this
 OFF_CURVE_PX = 110.0      # further than this from the profile abandons the drag
+PULL_OFF_PX = 26.0        # how far a "=" has to leave its node to come off it
 HIT_PX = 12.0             # how wide a segment is to click on, in pixels
 CURVE_PX_PER_SAMPLE = 5.0  # how finely the profile itself is drawn, on screen
 MIN_CURVE_PTS, MAX_CURVE_PTS = 24, 180
@@ -515,6 +518,7 @@ class EditorWindow(QMainWindow):
         self._ref_drag = None
         self._node_drag = None
         self._shape_drag = None
+        self._mode_drag = None
         self.picked_mark = None       # (segment, slot) of the selected mark
         self.add_item = None
         self._live_refresh = False
@@ -680,11 +684,15 @@ class EditorWindow(QMainWindow):
                 if isinstance(item, (AngleItem, PositionItem)):
                     return self._node_drag_start(item)
                 return self._ref_drag_start(item)
+            if which == "mode":
+                return self._mode_drag_start(item)
             return False
         if self._shape_drag is not None:
             move, end = self._shape_drag_move, self._shape_drag_end
         elif self._node_drag is not None:
             move, end = self._node_drag_move, self._node_drag_end
+        elif self._mode_drag is not None:
+            move, end = self._mode_drag_move, self._mode_drag_end
         else:
             move, end = self._ref_drag_move, self._ref_drag_end
         if phase == "move":
@@ -810,6 +818,20 @@ class EditorWindow(QMainWindow):
             act = menu.addAction(f"Delete dimension \u2018{quantity}\u2019")
             act.triggered.connect(
                 lambda *_, i=index, s=item.slot: self._delete_constraint(i, s))
+            con = self.model.segments[index].constraints[item.slot]
+            if con.quantity in RADIUS_QUANTITIES:
+                # a tick rather than two entries: it is one slot in one of two
+                # states, and the tick says which without being read
+                mode = menu.addAction("Continuous with previous")
+                mode.setCheckable(True)
+                mode.setChecked(is_continuous(con, index))
+                mode.setEnabled(con.quantity in CONTINUABLE)
+                if con.quantity not in CONTINUABLE:
+                    mode.setToolTip("continuity at that node belongs to the "
+                                    "next segment")
+                mode.triggered.connect(
+                    lambda on, i=index, s=item.slot:
+                    self._set_radius_mode(i, s, on))
             menu.addSeparator()
 
         if index is None:
@@ -1042,6 +1064,78 @@ class EditorWindow(QMainWindow):
                           + (f" -- the {was} is now {article} {now}"
                              if now != was else ""))
 
+    # ---- dragging a radius onto its node, or off it -----------------------
+    #
+    # Continuity is not a mode stored beside the radius: it IS the radius
+    # being measured from the node the segment begins at. So the gesture is
+    # the reference drag again, with one target instead of a row of them --
+    # drop the arrow on that node to hand the radius over, pull the "=" off
+    # it to take a number back. Unlike the other reference drags this one
+    # cannot preview itself: handing the radius over moves the profile, which
+    # needs a solve, so the mark follows the cursor only by highlight.
+
+    def _mode_drag_start(self, item):
+        node = item.segment            # the node its own segment begins at
+        if node >= len(self.node_items):
+            return False
+        to_continuous = not isinstance(item, ContinuityItem)
+        self._mode_drag = {"segment": item.segment, "slot": item.slot,
+                           "node": node, "to_continuous": to_continuous,
+                           "ready": False}
+        dot = self.node_items[node]
+        dot.setRect(-TARGET_PX, -TARGET_PX, 2 * TARGET_PX, 2 * TARGET_PX)
+        dot.setBrush(QBrush(TARGET))
+        self.hint.setText(
+            "drop it on the node to take the radius from the previous segment"
+            if to_continuous else
+            "pull it off the node to turn the radius into a number")
+        return True
+
+    def _mode_drag_move(self, view_pos):
+        drag = self._mode_drag
+        if drag is None:
+            return
+        at = self.view.mapFromScene(self.node_items[drag["node"]].pos())
+        gap = math.hypot(at.x() - view_pos.x(), at.y() - view_pos.y())
+        drag["ready"] = (gap <= OFF_CURVE_PX if drag["to_continuous"]
+                         else gap > PULL_OFF_PX)
+        self.node_items[drag["node"]].setBrush(
+            QBrush(SELECTED if drag["ready"] else TARGET))
+        if drag["to_continuous"]:
+            self.hint.setText(
+                "release to take the radius from the previous segment -- "
+                "the shape will move to match" if drag["ready"] else
+                "too far from the node -- release to leave the radius as it is")
+        else:
+            self.hint.setText(
+                "release to freeze the radius at the value it has now"
+                if drag["ready"] else
+                "still on the node -- release to leave it continuous")
+
+    def _mode_drag_end(self):
+        drag, self._mode_drag = self._mode_drag, None
+        for dot in self.node_items:
+            dot.setRect(-NODE_PX, -NODE_PX, 2 * NODE_PX, 2 * NODE_PX)
+        self.update_selection()
+        if drag is None or not drag["ready"]:
+            self.hint.setText("radius unchanged")
+            return
+        self._set_radius_mode(drag["segment"], drag["slot"],
+                              drag["to_continuous"])
+
+    def _set_radius_mode(self, i, slot, continuous):
+        """Switch a radius slot, and say which way it went and what it cost."""
+        message = self.model.set_radius_mode(i, slot, continuous)
+        if message:
+            self.hint.setText(message)
+            return
+        con = self.model.segments[i].constraints[slot]
+        if continuous:
+            self.hint.setText("radius now continuous with the previous "
+                              "segment -- the shape moved to match")
+        else:
+            self.hint.setText(f"radius fixed at {float(con.value):g}")
+
     def _delete_constraint(self, i, slot):
         quantity = self.model.segments[i].constraints[slot].quantity
         was = self.model.segments[i].kind
@@ -1060,9 +1154,24 @@ class EditorWindow(QMainWindow):
         """Open a value box on a dimension label."""
         if not item.editable:
             if isinstance(item, ContinuityItem):
-                self.hint.setText("'=' marks a radius continuous with the "
-                                  "previous segment -- switch it to a value in "
-                                  "the panel to type one")
+                # typing a number IS the act of making it a value, so do that
+                # instead of saying where to go and doing nothing. The radius
+                # freezes at what it has now, so the box opens on the number
+                # that was already on screen and nothing has moved.
+                i, slot = item.segment, item.slot
+                message = self.model.set_radius_mode(i, slot, False)
+                if message:
+                    self.hint.setText(message)
+                    return
+                fresh = next((it for j, it in self.dim_items
+                              if j == i and isinstance(it, RadiusItem)
+                              and it.slot == slot and it.editable), None)
+                if fresh is None:
+                    self.hint.setText("radius is a value now")
+                    return
+                self._picked(fresh)
+                self.edit_dimension(fresh)
+                return
             else:
                 self.hint.setText("this one is worked out by a function, so "
                                   "there is no number here to edit")
