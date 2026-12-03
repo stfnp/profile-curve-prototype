@@ -28,9 +28,19 @@ by one, and the merge is just the first step of the same shift. Values are
 left alone, which keeps the relationship a constraint states even though the
 shape moves.
 
-Inserting is still open: it splits one node into two, and a reference to the
-old node could mean either of them. What it does today is pinned by a test. The editor draws every constraint on the canvas the
-way a technical drawing would, and most of them can be dragged.
+Adding a segment in the middle is done by **splitting** one, which is the
+only form of it that always works. Inserting asks a chain to absorb a segment
+it was not built around and usually it cannot; a split asks nothing, because
+both halves are handed the geometry the solver has just worked out. The two
+halves divide the original's constraints by which end they talk about -- the
+second half ends where the original ended, so what it says about that end is
+carried across word for word, while the first half keeps the start-side
+intent and has the rest measured off the curve. The cut is G2, so a join
+survives on both sides of it. Afterwards the profile is checked against where
+it was and the split is refused if anything moved.
+
+The editor draws every constraint on the canvas the way a technical drawing
+would, and most of them can be dragged.
 
 | file | what it holds |
 | --- | --- |

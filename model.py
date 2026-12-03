@@ -19,6 +19,7 @@ model allows.
 """
 
 
+import math
 from dataclasses import replace
 
 import numpy as np
@@ -48,6 +49,16 @@ PAD_ORDER = {
     "spiral": ("radius_start", "radius_end", "length", "angle", "x", "y"),
 }
 DEFAULT_LENGTH = 20.0        # for the very first segment, in model units
+
+# How the first half of a split is described. Length and the curvature at
+# each end: every one of these is a linear row in the solver's variables, so
+# the half gets an explicit solve with no search and no branch to choose --
+# which is what makes a split land on the geometry it was taken from.
+SPLIT_FORM = {"line": ("length",),
+              "arc": ("radius", "length"),
+              "spiral": ("radius_start", "radius_end", "length")}
+SPLIT_MARGIN = 0.05          # how far from either end a cut is kept
+SPLIT_TOL = 1e-6             # a node that moves more than this is a failure
 
 
 def _carry_over(keep, kind):
@@ -183,6 +194,96 @@ class ProfileModel:
 
     def append(self, segment):
         return self.insert(len(self.segments), segment)
+
+    def split(self, index, fraction=0.5):
+        """Cut a segment in two without moving the profile at all.
+
+        Inserting a segment between two others asks the chain to absorb
+        something it was not built around, and it usually cannot. A split asks
+        nothing: the two halves are handed the geometry the solver has just
+        worked out, so a solution is known to exist before the solve begins.
+
+        The halves divide the original's dimensions by which END they talk
+        about. The second half ends where the original ended, so everything
+        said about that end -- x, y, angle, the far radius -- is still true
+        word for word and is carried across untouched. The first half begins
+        where the original began, so the start-side intent is its to keep:
+        notably a continuous radius, which stays a join at the same node. What
+        is left of the first half is measured off the geometry.
+
+        The cut is G2 by construction -- both halves meet at one curvature --
+        so a continuity constraint on the second half holds exactly too, once
+        it is re-pointed at the node that now begins it.
+        """
+        if not 0 <= index < len(self.segments):
+            return f"there is no segment {index} to split"
+        if index >= len(self.solved):
+            return "a segment has to be solved before it can be split"
+        kind = self.segments[index].kind
+        if kind not in SPLIT_FORM:
+            return f"a {kind} cannot be split"
+
+        t = min(max(float(fraction), SPLIT_MARGIN), 1.0 - SPLIT_MARGIN)
+        solved = self.solved[index]
+        k_cut = solved.k0 + (solved.k1 - solved.k0) * t
+        measured = {"length": t * solved.L,
+                    "radius": to_radius(k_cut),
+                    "radius_start": to_radius(solved.k0),
+                    "radius_end": to_radius(k_cut)}
+
+        # the join the original had, if it had one, belongs to the half that
+        # still begins at that node
+        joined = any(is_continuous(c, index)
+                     for c in self.segments[index].constraints)
+        first = Segment([
+            Constraint(q, 0.0, index) if joined and q in CONTINUABLE
+            else Constraint(q, measured[q])
+            for q in SPLIT_FORM[kind]])
+
+        second = []
+        for con in self.segments[index].constraints:
+            node = _node_reference(con)
+            if is_continuous(con, index):
+                # "no jump where I begin" has to follow the segment to the
+                # node that begins it now, which is the one the cut made
+                con = replace(con, reference=index + 1)
+            elif con.quantity == "length" and node in (None, index):
+                # only an OWN length is shortened by the cut. One measured
+                # from an earlier node is the arc length from there to the
+                # end, which the cut leaves exactly as it was
+                con = replace(con, value=(1.0 - t) * solved.L)
+            elif con.quantity == "radius_start":
+                # it describes the start, and this half starts at the cut
+                con = replace(con, value=measured["radius_end"])
+            elif node is not None and node > index:
+                con = replace(con, reference=node + 1)
+            second.append(con)
+
+        moved = self._renumbered_for_insert(index)
+        candidate = (moved[:index] + [first, Segment(second)]
+                     + moved[index + 1:])
+
+        kept = [(s.end.x, s.end.y, s.end.theta) for s in self.solved]
+        message = self._commit(candidate, "split")
+        if message:
+            return message
+
+        # The second half keeps whatever positional dimensions the original
+        # had, and a position can have more than one answer. The geometry is
+        # known here, so rather than trust the branch the solver picked, check
+        # it: every node that existed before has to still be where it was.
+        now = [(s.end.x, s.end.y, s.end.theta) for s in self.solved]
+        # these are segment ENDS, so the original segment `index` ends where
+        # the second half now ends: everything from it on has shifted by one
+        gap = max((math.dist(was[:2], now[i if i < index else i + 1][:2])
+                   for i, was in enumerate(kept)), default=0.0)
+        if gap > SPLIT_TOL:
+            self.undo()
+            return (f"split refused: it would have moved the profile by "
+                    f"{gap:.3g}")
+        self.note = (f"segment {index} split in two at {t:.0%} of its length; "
+                     f"the profile did not move ({gap:.1g})")
+        return None
 
     def delete(self, index):
         """Remove a segment, and move every reference to where it now belongs.

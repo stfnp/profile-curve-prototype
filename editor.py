@@ -487,7 +487,9 @@ class ProfileView(QGraphicsView):
         if self._on_menu is None:
             super().contextMenuEvent(event)
             return
-        self._on_menu(self._pick_at(QPointF(event.pos())), event.globalPos())
+        # the scene point too: "split segment" means where you clicked
+        self._on_menu(self._pick_at(QPointF(event.pos())), event.globalPos(),
+                      self.mapToScene(event.pos()))
         event.accept()
 
     def mouseReleaseEvent(self, event):
@@ -615,23 +617,24 @@ class EditorWindow(QMainWindow):
 
         # No type to choose -- a new segment is the plainest thing that has a
         # shape, and saying more about it in the panel above is what turns it
-        # into an arc or a spiral. What there IS to choose is where it goes,
-        # which is the same before/after the context menu offers.
+        # into an arc or a spiral. Nor is there a place to choose: a new
+        # segment goes on the end, where there is nothing to disturb, and a
+        # segment in the MIDDLE of the profile is made by splitting one,
+        # which is the only way of it that always works.
         tail = QHBoxLayout()
-        self.before_button = QPushButton("Add before", box)
-        self.before_button.clicked.connect(
-            lambda: self._insert_at(self.insert_before))
-        self.after_button = QPushButton("Add after", box)
-        self.after_button.clicked.connect(
-            lambda: self._insert_at(self.insert_after))
+        self.add_button = QPushButton("+ segment", box)
+        self.add_button.setToolTip("Append a segment at the end of the "
+                                   "profile. To put one in the middle, split "
+                                   "a segment on the canvas.")
+        self.add_button.clicked.connect(
+            lambda: self._insert_at(len(self.model.segments)))
         self.undo_button = QPushButton("Undo", box)
         self.undo_button.clicked.connect(self._undo)
         self.redo_button = QPushButton("Redo", box)
         self.redo_button.clicked.connect(self._redo)
         self.delete_button = QPushButton("Delete", box)
         self.delete_button.clicked.connect(self._delete)
-        tail.addWidget(self.before_button)
-        tail.addWidget(self.after_button)
+        tail.addWidget(self.add_button)
         tail.addWidget(self.delete_button)
         tail.addStretch(1)
         tail.addWidget(self.undo_button)
@@ -652,18 +655,6 @@ class EditorWindow(QMainWindow):
         return box
 
     # ---- edits ------------------------------------------------------------
-
-    @property
-    def insert_before(self):
-        """Where "before" puts one: in front of the selection, or of the lot."""
-        sel = self.selected
-        return 0 if sel is None else sel
-
-    @property
-    def insert_after(self):
-        """And "after": behind the selection, or at the end of the profile."""
-        sel = self.selected
-        return len(self.model.segments) if sel is None else sel + 1
 
     def _insert_at(self, at):
         was_empty = not self.model.segments
@@ -691,6 +682,15 @@ class EditorWindow(QMainWindow):
             self.hint.setText("select a segment to delete")
             return
         self._delete_segment(self.selected)
+
+    def _split_segment(self, i, fraction=0.5):
+        """Cut a segment in two, leaving the profile exactly where it is."""
+        message = self.model.split(i, fraction)
+        if message:
+            self.hint.setText(message)
+            return
+        self.table.selectRow(i)        # the first half: the new description
+        self.hint.setText(self.model.note)
 
     def _delete_segment(self, i):
         name = f"segment {i}"
@@ -837,7 +837,7 @@ class EditorWindow(QMainWindow):
             for k in sorted(state["slots"]))
         self.hint.setText(names)
 
-    def show_menu(self, item, where):
+    def show_menu(self, item, where, scene=None):
         """Right-click: what can be done to whatever is under the cursor.
 
         The canvas is meant to be where the modelling happens, and a menu is
@@ -849,12 +849,17 @@ class EditorWindow(QMainWindow):
             return                      # a button has nothing to offer
         if item is not None:
             self._picked(item)          # right-click selects, as left does
-        menu = self.build_menu(item)
+        menu = self.build_menu(item, scene)
         if menu is not None:
             menu.exec(where)
 
-    def build_menu(self, item):
-        """The menu for whatever was clicked, or None if it offers nothing."""
+    def build_menu(self, item, scene=None):
+        """The menu for whatever was clicked, or None if it offers nothing.
+
+        `scene` is where the click landed, in model coordinates. Only the
+        split uses it: a cut has a position, and the one the user pointed at
+        is a better answer than the middle.
+        """
         if isinstance(item, AddItem):
             return None
         menu = QMenu(self)
@@ -929,14 +934,16 @@ class EditorWindow(QMainWindow):
                 full.setEnabled(False)
             menu.addSeparator()
 
-            # no name needed: the one you right-clicked is the one selected,
-            # and "before"/"after" can only mean relative to it
-            menu.addAction("Add segment before"
-                           ).triggered.connect(
-                lambda *_, at=index: self._insert_at(at))
-            menu.addAction("Add segment after"
-                           ).triggered.connect(
-                lambda *_, at=index + 1: self._insert_at(at))
+            # the one way of adding a segment in the middle that always
+            # works, so it leads the group
+            at = (0.5 if scene is None or index >= len(self.model.solved)
+                  else self._fraction_at(index, scene))
+            # the only way of adding a segment in the middle: inserting one
+            # asks the chain to absorb something it was not built around,
+            # and a split asks it nothing
+            menu.addAction("Split segment here" if scene is not None
+                           else "Split segment").triggered.connect(
+                lambda *_, i=index, t=at: self._split_segment(i, t))
             menu.addSeparator()
             menu.addAction("Delete segment"
                            ).triggered.connect(
