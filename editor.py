@@ -817,6 +817,19 @@ class EditorWindow(QMainWindow):
             menu.addAction("Add segment at the end").triggered.connect(
                 lambda *_: self._insert_at(at))
         else:
+            options = self.model.addable(index)
+            if options:
+                add = menu.addMenu("Add dimension")
+                for quantity in options:
+                    add.addAction(quantity).triggered.connect(
+                        lambda *_, i=index, q=quantity:
+                        self._add_constraint(i, q))
+            else:
+                # a spiral says all three things already: show why it is grey
+                full = menu.addAction("Add dimension")
+                full.setEnabled(False)
+            menu.addSeparator()
+
             # no name needed: the one you right-clicked is the one selected,
             # and "before"/"after" can only mean relative to it
             menu.addAction("Add segment before"
@@ -1016,6 +1029,18 @@ class EditorWindow(QMainWindow):
         else:
             self.hint.setText(f"{drag['item'].noun} now measured from "
                               f"{self._reference_name(drag['segment'], node)}")
+
+    def _add_constraint(self, i, quantity):
+        was = self.model.segments[i].kind
+        message = self.model.add_constraint(i, quantity)
+        if message:
+            self.hint.setText(message)
+            return
+        now = self.model.segments[i].kind
+        article = "an" if now[:1] in "aeiou" else "a"
+        self.hint.setText(f"added {quantity}"
+                          + (f" -- the {was} is now {article} {now}"
+                             if now != was else ""))
 
     def _delete_constraint(self, i, slot):
         quantity = self.model.segments[i].constraints[slot].quantity

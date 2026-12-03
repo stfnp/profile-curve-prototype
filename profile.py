@@ -59,7 +59,7 @@ Requires numpy and scipy. Drawing lives in plots.py.
 from dataclasses import dataclass, field
 from itertools import product
 import numpy as np
-from scipy.optimize import brentq, least_squares
+from scipy.optimize import brentq, least_squares, minimize_scalar
 
 MAX_TURN_DEG = 180.0      # max |theta(s) - theta_start| within one segment
 N_GAUSS = 32              # quadrature points per segment
@@ -67,6 +67,7 @@ N_GAUSS = 32              # quadrature points per segment
 # search box for the scaled unknowns (L/ref, dtheta, A)
 L_MIN, L_MAX = 1e-4, 40.0
 A_MAX = 8.0 * np.pi
+TOUCH_TOL = 1e-9     # a target the curve grazes rather than crosses
 N_SCAN = 6000             # samples along a line  (k = 2)
 N_GRID = 90               # samples per axis on a plane  (k = 1)
 
@@ -367,6 +368,26 @@ def _solve(seg, st, lin, pos, ref, max_turn_rad):
         roots = [float(ts[i]) for i in exact]
         roots += [brentq(f, ts[i], ts[i + 1], xtol=1e-14, rtol=1e-14)
                   for i in cross]
+        if not roots:
+            # A target the curve only touches has no sign change to find: the
+            # straight configuration of a segment told its own x is exactly
+            # such a point, so "measure it off the shape it has now" would
+            # otherwise be refused by the thing that measured it. Fall back to
+            # the closest sample and polish it; accept only a true touch.
+            good = np.flatnonzero(np.isfinite(vals))
+            if len(good):
+                j = good[np.argmin(np.abs(vals[good]))]
+                lo = ts[max(j - 1, 0)]
+                hi = ts[min(j + 1, len(ts) - 1)]
+                if hi > lo:
+                    best = minimize_scalar(lambda t: abs(f(t)),
+                                           bounds=(lo, hi), method="bounded",
+                                           options={"xatol": 1e-14})
+                    t = float(best.x)
+                else:
+                    t = float(ts[j])
+                if abs(f(t)) <= TOUCH_TOL * max(1.0, abs(target)):
+                    roots = [t]
         if not roots:
             raise SegmentError(_unreachable(which, target, vals, lin))
         # smallest L, or smallest |dtheta| when L does not vary along the line

@@ -24,7 +24,7 @@ from dataclasses import replace
 import numpy as np
 
 from constraints import (ALLOWED, CONTINUABLE, DOF, KIND_OF_COUNT,
-                         RADIUS_QUANTITIES, Constraint, Segment, State,
+                         RADIUS_QUANTITIES, Constraint, Segment, State, _a,
                          compile_segments, is_continuous, measure,
                          solve_profile, to_radius)
 from profile import MAX_TURN_DEG, SegmentError, solve_segment
@@ -48,6 +48,25 @@ PAD_ORDER = {
     "spiral": ("radius_start", "radius_end", "length", "angle", "x", "y"),
 }
 DEFAULT_LENGTH = 20.0        # for the very first segment, in model units
+
+
+def _carry_over(keep, kind):
+    """Which of `keep` survives becoming `kind`, and the quantities they take.
+
+    Returns the fitted constraints and the set of quantities they occupy, so
+    the caller can see what is left over without committing to anything.
+    """
+    fitted, used = [], set()
+    for con in keep:
+        quantity = con.quantity
+        if quantity not in ALLOWED[kind]:
+            quantity = REMAP.get((quantity, kind))
+        if quantity is None or quantity in used or len(fitted) >= DOF[kind]:
+            continue
+        fitted.append(con if quantity == con.quantity
+                      else replace(con, quantity=quantity))
+        used.add(quantity)
+    return fitted, used
 
 
 def _node_reference(constraint):
@@ -285,19 +304,42 @@ class ProfileModel:
         segments[i] = replace(segments[i], constraints=cons)
         return self._commit(segments, "reference")
 
-    def add_constraint(self, i):
+    def add_constraint(self, i, quantity=None):
         """Say one more thing about a segment, which makes it a richer type.
 
         A line told a second thing becomes an arc, an arc told a third becomes
         a spiral. The new slot is measured off the geometry the segment has
         right now, so saying more about it does not move it.
+
+        `quantity` picks which thing to say; without one the padding order
+        chooses, which is what the panel's button does.
         """
         seg = self.segments[i]
         if len(seg.constraints) + 1 not in KIND_OF_COUNT:
             return (f"a segment can carry at most {max(KIND_OF_COUNT)} "
                     "dimensions")
-        return self._retype(i, list(seg.constraints),
-                            KIND_OF_COUNT[len(seg.constraints) + 1], "add")
+        kind = KIND_OF_COUNT[len(seg.constraints) + 1]
+        if quantity is not None and quantity not in self.addable(i):
+            return f"{_a(kind)} here has no free slot for {quantity!r}"
+        return self._retype(i, list(seg.constraints), kind, "add", quantity)
+
+    def addable(self, i):
+        """The quantities a new slot on segment i could take, likeliest first.
+
+        Adding changes the type, and the type decides what the existing slots
+        become -- an arc's radius becomes a spiral's starting radius. So the
+        free quantities are what the richer type allows minus what the carried
+        slots already hold, which is why this asks _carry_over rather than
+        looking at the quantities as they read now.
+        """
+        seg = self.segments[i]
+        count = len(seg.constraints) + 1
+        if count not in KIND_OF_COUNT:
+            return []
+        kind = KIND_OF_COUNT[count]
+        _, used = _carry_over(list(seg.constraints), kind)
+        return [q for q in PAD_ORDER[kind]
+                if q in ALLOWED[kind] and q not in used]
 
     def remove_constraint(self, i, slot):
         """Say one thing less, which makes it a plainer type.
@@ -312,7 +354,7 @@ class ProfileModel:
         keep = [c for k, c in enumerate(seg.constraints) if k != slot]
         return self._retype(i, keep, KIND_OF_COUNT[len(keep)], "remove")
 
-    def _retype(self, i, keep, kind, what):
+    def _retype(self, i, keep, kind, what, prefer=None):
         """Fit `keep` to what `kind` can express, then pad it out to the count.
 
         Quantities are carried across where there is an obvious reading: an
@@ -322,17 +364,8 @@ class ProfileModel:
         """
         seg = self.segments[i]
         was_continuous = any(is_continuous(c, i) for c in seg.constraints)
-        fitted, used = [], set()
-        for con in keep:
-            quantity = con.quantity
-            if quantity not in ALLOWED[kind]:
-                quantity = REMAP.get((quantity, kind))
-            if quantity is None or quantity in used or len(fitted) >= DOF[kind]:
-                continue
-            fitted.append(con if quantity == con.quantity
-                          else replace(con, quantity=quantity))
-            used.add(quantity)
-        for q in PAD_ORDER[kind]:
+        fitted, used = _carry_over(keep, kind)
+        for q in ((prefer,) if prefer else ()) + PAD_ORDER[kind]:
             if len(fitted) >= DOF[kind]:
                 break
             if q in ALLOWED[kind] and q not in used:
