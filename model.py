@@ -272,7 +272,7 @@ class ProfileModel:
         the segment itself begins at.
         """
         if not 0 <= node <= i:
-            return "a constraint can only look back"
+            return "a dimension can only look back"
         segments = list(self.segments)
         reference = node
 
@@ -295,7 +295,7 @@ class ProfileModel:
         seg = self.segments[i]
         if len(seg.constraints) + 1 not in KIND_OF_COUNT:
             return (f"a segment can carry at most {max(KIND_OF_COUNT)} "
-                    "constraints")
+                    "dimensions")
         return self._retype(i, list(seg.constraints),
                             KIND_OF_COUNT[len(seg.constraints) + 1], "add")
 
@@ -308,7 +308,7 @@ class ProfileModel:
         seg = self.segments[i]
         if len(seg.constraints) - 1 not in KIND_OF_COUNT:
             return (f"a segment needs at least {min(KIND_OF_COUNT)} "
-                    "constraint to have a shape")
+                    "dimension to have a shape")
         keep = [c for k, c in enumerate(seg.constraints) if k != slot]
         return self._retype(i, keep, KIND_OF_COUNT[len(keep)], "remove")
 

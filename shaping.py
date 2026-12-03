@@ -149,7 +149,7 @@ class Drag:
 
         free = free_slots(segments[i], i)
         if not free:
-            self.reason = ("every constraint here is continuous or computed, "
+            self.reason = ("every dimension here is continuous or computed, "
                            "so there is no number for a drag to change")
             return
 
@@ -182,7 +182,7 @@ class Drag:
         rank = int(np.sum(sv > RANK_TOL * max(1.0, sv[0])))
         self.basis = vt[rank:].T
         if self.basis.shape[1] != len(movable):
-            self.reason = "this segment's constraints repeat each other"
+            self.reason = "this segment's dimensions repeat each other"
             return
         self.slots = movable
 

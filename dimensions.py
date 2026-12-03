@@ -166,7 +166,9 @@ class LengthItem(AnnotationItem):
 
     @property
     def label(self):
-        return f"L{abs(self.value):.4g}" if self.value is not None else "L"
+        # no prefix: a length is drawn along the curve and a radius points
+        # at it, so the shape of the mark already says which is which
+        return f"{abs(self.value):.4g}" if self.value is not None else "f(...)"
 
     def _font(self):
         font = QFont()

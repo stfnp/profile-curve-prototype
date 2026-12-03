@@ -214,7 +214,7 @@ def _node_index(ref, i, quantity):
     if isinstance(ref, int) and not isinstance(ref, bool):
         if not 0 <= ref <= i:
             raise ProfileError(i, f"{quantity!r} references node {ref}, which is "
-                                  "not solved yet -- a constraint can only look "
+                                  "not solved yet -- a dimension can only look "
                                   f"back, so at most node {i} here")
         return ref
     raise ProfileError(i, f"{quantity!r} has reference {ref!r}; use the index "
@@ -279,7 +279,7 @@ def plan(start, segments):
         if len(seg.constraints) not in KIND_OF_COUNT:
             raise ProfileError(
                 i, f"a segment takes {min(KIND_OF_COUNT)} to "
-                   f"{max(KIND_OF_COUNT)} constraints, but "
+                   f"{max(KIND_OF_COUNT)} dimensions, but "
                    f"{len(seg.constraints)} were given")
         lowered, seen = [], set()
         for con in seg.constraints:
@@ -292,7 +292,7 @@ def plan(start, segments):
                 raise ProfileError(
                     i, f"{con.quantity!r} does not apply to "
                        f"{_a(seg.kind)}, which is what {len(seg.constraints)} "
-                       f"constraints make this; allowed here: "
+                       f"dimensions make this; allowed here: "
                        f"{sorted(ALLOWED[seg.kind])}")
             low = _lower(con, i, start)
             if low.key in seen:

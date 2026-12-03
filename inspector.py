@@ -195,7 +195,7 @@ class SegmentInspector(QWidget):
             self.grid.addWidget(value, row, 3)
 
         row = len(seg.constraints)
-        more = QPushButton("+ constraint")
+        more = QPushButton("+ dimension")
         more.setToolTip("Say one more thing about this segment. It becomes a "
                         "richer type, and the new slot is measured off the "
                         "shape it has now, so nothing moves.")

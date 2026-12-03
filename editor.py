@@ -193,10 +193,10 @@ class FilterBar(QFrame):
     the whole profile.
     """
 
-    KINDS = (("radius", "Show radius", True),
-             ("length", "Show length", True),
-             ("angle", "Show angles", True),
-             ("position", "Show positions", True))
+    KINDS = (("radius", "Show all radii", True),
+             ("length", "Show all lengths", True),
+             ("angle", "Show all angles", True),
+             ("position", "Show all positions", True))
 
     def __init__(self, parent, on_change):
         super().__init__(parent)
@@ -490,7 +490,7 @@ class ProfileView(QGraphicsView):
 class EditorWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Profile editor -- prototype")
+        self.setWindowTitle("Profile editor")
         self.resize(1250, 740)
         self.model = ProfileModel()
         self.model.subscribe(self.refresh)
@@ -620,8 +620,8 @@ class EditorWindow(QMainWindow):
             self.hint.setText(err)
             return
         self.hint.setText(f"inserted a {self.model.segments[at].kind} at "
-                          f"position {at} -- add constraints to change what "
-                          f"it is")
+                          f"position {at} -- add dimensions to change "
+                          f"what it is")
         self.table.selectRow(at)
         if was_empty:
             self.view.fit(self._bounds())
@@ -807,7 +807,7 @@ class EditorWindow(QMainWindow):
 
         if mark:
             quantity = self.model.segments[index].constraints[item.slot].quantity
-            act = menu.addAction(f"Delete constraint \u2018{quantity}\u2019")
+            act = menu.addAction(f"Delete dimension \u2018{quantity}\u2019")
             act.triggered.connect(
                 lambda *_, i=index, s=item.slot: self._delete_constraint(i, s))
             menu.addSeparator()
