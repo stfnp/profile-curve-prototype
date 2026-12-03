@@ -211,6 +211,25 @@ class FilterBar(QFrame):
         layout.setSpacing(1)
         font = QFont()
         font.setPointSize(8)
+        self._on_change = on_change
+
+        # one switch over the four: it shows the state of the kinds below it,
+        # so a partial tick is a reading of them rather than a third setting
+        # to choose. Clicking it is always all-or-nothing.
+        self.master = QCheckBox("Show all dimensions", self)
+        self.master.setFont(font)
+        self.master.setTristate(True)
+        self.master.clicked.connect(self._master_clicked)
+        layout.addWidget(self.master)
+
+        line = QFrame(self)
+        line.setFrameShape(QFrame.HLine)
+        line.setFrameShadow(QFrame.Plain)
+        line.setStyleSheet("color: #d5dae3;")
+        layout.addSpacing(3)
+        layout.addWidget(line)
+        layout.addSpacing(3)
+
         self.boxes = {}
         for key, text, ready in self.KINDS:
             box = QCheckBox(text, self)
@@ -218,10 +237,39 @@ class FilterBar(QFrame):
             box.setEnabled(ready)
             if not ready:
                 box.setToolTip("nothing drawn for these yet")
-            box.toggled.connect(on_change)
+            box.toggled.connect(self._kind_toggled)
             layout.addWidget(box)
             self.boxes[key] = box
+        self._sync()
         self.adjustSize()
+
+    def _master_clicked(self, _checked):
+        """All on, or all off.
+
+        Qt would walk a tristate box through its partial state on a click;
+        what the user means by clicking this one is "show the lot" or "show
+        none of it", so the half-way state is only ever something it reports.
+        """
+        want = not all(box.isChecked() for box in self.boxes.values())
+        for box in self.boxes.values():
+            box.blockSignals(True)
+            box.setChecked(want)
+            box.blockSignals(False)
+        self._sync()
+        self._on_change()
+
+    def _kind_toggled(self, _checked):
+        self._sync()
+        self._on_change()
+
+    def _sync(self):
+        """Make the top switch read what the ones below it say."""
+        on = sum(box.isChecked() for box in self.boxes.values())
+        state = (Qt.Checked if on == len(self.boxes)
+                 else Qt.Unchecked if on == 0 else Qt.PartiallyChecked)
+        self.master.blockSignals(True)
+        self.master.setCheckState(state)
+        self.master.blockSignals(False)
 
     def shows(self, category):
         box = self.boxes.get(category)
