@@ -37,8 +37,8 @@ from PySide6.QtWidgets import (QApplication, QGraphicsEllipseItem, QGraphicsItem
                                QTableWidgetItem, QVBoxLayout, QWidget)
 
 import crashlog
-from constraints import (CONTINUABLE, RADIUS_QUANTITIES, Constraint, Segment,
-                         is_continuous)
+from constraints import (CONTINUABLE, KIND_OF_COUNT, RADIUS_QUANTITIES,
+                         Constraint, Segment, is_continuous)
 from dimensions import (AngleItem, AnnotationItem, ContinuityItem,
                         PositionItem, RadiusItem, annotation_items,
                         span_geometry)
@@ -899,6 +899,12 @@ class EditorWindow(QMainWindow):
             # no name needed, as with "Delete segment": the mark you
             # right-clicked is the one the entry is about, and it is selected
             act = menu.addAction("Delete dimension")
+            # the last one cannot go: a segment with nothing said about it has
+            # no shape to draw. The panel greys its "-" for the same reason
+            if len(self.model.segments[index].constraints) <= min(KIND_OF_COUNT):
+                act.setEnabled(False)
+                act.setToolTip(f"a segment needs at least {min(KIND_OF_COUNT)} "
+                               "dimension to have a shape")
             act.triggered.connect(
                 lambda *_, i=index, s=item.slot: self._delete_constraint(i, s))
             # and nothing about the segment: the segment has its own menu, a
