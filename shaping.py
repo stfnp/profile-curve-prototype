@@ -22,6 +22,16 @@ point follows the cursor. With one it slides along a one-parameter family,
 which is the constraint structure showing through and worth seeing rather
 than hiding. With none, nothing moves.
 
+With three -- a spiral carrying three plain numbers -- a point in the plane
+leaves one number over, and where that one goes decides how the gesture
+feels. Spent on an arbitrary slot it goes into the EXIT DIRECTION, which then
+swings about as the point is dragged, and since everything downstream hangs
+off that direction the whole profile pivots with it. Spent on holding the
+exit direction still instead, the drag is local: the node goes where it is
+put and the rest of the profile follows without turning. Turning the exit
+direction is then a gesture of its own -- aim="turn" -- which holds the node
+and moves the direction, the same three numbers divided the other way.
+
 The arithmetic is done in the solver's own unknowns, (L, dtheta, A), where
 every constraint except x and y is a linear row -- the same rows solve_segment
 builds. Type and frozen constraints pin some rows; what is left is an affine
@@ -174,16 +184,19 @@ class Drag:
     purely local search cannot cross from one way round a circle to the other.
     """
 
-    def __init__(self, start, segments, solved, i, fraction):
+    def __init__(self, start, segments, solved, i, fraction, aim="point"):
         self.reason = None            # why nothing can move, if so
         self.slots = []               # the constraint slots this drag writes
         self.i, self.fraction = i, fraction
+        self.aim = aim                # "point": move it. "turn": turn it.
+        self.holds_turn = False
         self.segments, self.start, self.solved = segments, start, solved
         if not 0 <= i < len(solved):
             self.reason = "that segment has not been solved"
             return
         self.st = solved[i].start
         self.u0 = _unknowns(solved[i])
+        self.anchor = grab_point(solved[i], fraction)   # where the grab is now
 
         try:
             lowered = plan(start, segments)[i]
@@ -197,16 +210,9 @@ class Drag:
                            "so there is no number for a drag to change")
             return
 
-        # Two numbers is what a point in the plane asks for. A spiral with
-        # three to spare has a whole family of answers, so hold the earliest
-        # one still -- for the usual radius_start, radius_end, length that
-        # keeps the curvature it starts with and spends the other two.
         rows = list(TYPE_ROWS[segments[i].kind])
         held = [k for k in range(len(segments[i].constraints)) if k not in free]
         movable = list(free)
-        while len(movable) > 2:
-            held.append(movable.pop(0))
-
         for k in held:
             low = lowered[k]
             row = _row(low.key, float(low.fn(solved)), self.st.theta)
@@ -216,16 +222,30 @@ class Drag:
                 return
             rows.append(row)
 
-        matrix = np.array([r[:3] for r in rows], dtype=float)
-        if matrix.shape[0] + len(movable) != 3:
-            self.reason = "this segment does not add up to three unknowns"
-            return
+        # the one number a point in the plane leaves over, spent on holding
+        # the exit direction. dtheta is the second unknown, so that is the
+        # row (0, 1, 0) -- as linear as any constraint the solver is given.
+        if aim == "turn":
+            if len(movable) != 3:
+                self.reason = ("turning the end of a segment needs three "
+                               f"numbers to spend, and this one has "
+                               f"{len(movable)}")
+                return
+        elif len(movable) == 3:
+            self.holds_turn = True
+            rows.append((0.0, 1.0, 0.0, float(self.u0[1])))
+
         # u0 already satisfies every one of those rows -- it IS the current
         # solution -- so the only thing left to find is the null space
-        _, sv, vt = np.linalg.svd(matrix)
-        rank = int(np.sum(sv > RANK_TOL * max(1.0, sv[0])))
-        self.basis = vt[rank:].T
-        if self.basis.shape[1] != len(movable):
+        matrix = np.array([r[:3] for r in rows],
+                          dtype=float).reshape(len(rows), 3)
+        if len(rows):
+            _, sv, vt = np.linalg.svd(matrix)
+            rank = int(np.sum(sv > RANK_TOL * max(1.0, sv[0])))
+            self.basis = vt[rank:].T
+        else:
+            self.basis = np.eye(3)          # a turn drag holds nothing still
+        if self.basis.shape[1] != len(movable) - (1 if self.holds_turn else 0):
             self.reason = "this segment's dimensions repeat each other"
             return
         self.slots = movable
@@ -269,29 +289,62 @@ class Drag:
                 hi = mid
         return t * lo
 
+    def wanted_angle(self, target):
+        """Which way the cursor is asking the end to point.
+
+        Measured from the node the handle turns about, and brought to within
+        half a turn of where it points now -- so a lever swung right round
+        asks for the nearest reading of that direction, not one a whole turn
+        away that the segment would have to wind up to reach.
+        """
+        now = self.st.theta + float(self.u0[1])
+        aim = math.atan2(target[1] - self.anchor[1],
+                         target[0] - self.anchor[0])
+        return now + (aim - now + math.pi) % (2.0 * math.pi) - math.pi
+
     def at(self, target):
-        """Aim the grabbed point at target.
+        """Aim the grabbed point at target -- or, for a turn, the exit
+        direction at it, with the grabbed point held where it is.
 
         Returns (values, reached, missed, segment): the new value for each
         slot, where the point actually ended up, how far short of the cursor
-        that was, and segment i as the SOLVER reads those values back -- which
-        is the expensive thing to work out and would otherwise be worked out
-        twice, once here and once by whoever commits the result.
+        that was (in radians for a turn), and segment i as the SOLVER reads
+        those values back -- which is the expensive thing to work out and
+        would otherwise be worked out twice, once here and once by whoever
+        commits the result.
         """
         if self.reason is not None:
             return None, None, None, None
         tx, ty = target
-
-        def residual(t):
-            got = _point(self.st, self.u0 + self.basis @ t, self.fraction)
-            if got is None:
-                return np.array([1e6, 1e6])
-            return np.array([got[0] - tx, got[1] - ty])
-
         scale = self._scale(target)
+        want = self.wanted_angle(target) if self.aim == "turn" else None
+
+        if self.aim == "turn":
+            # three residuals, three numbers: hold the node, turn the exit.
+            # The angle is weighted by a length so that a radian of it counts
+            # for about as much as the segment is long, which is what keeps
+            # the fit from trading away the node to gain a degree.
+            weight = max(float(self.u0[0]), 1e-9)
+
+            def residual(t):
+                u = self.u0 + self.basis @ t
+                got = _point(self.st, u, self.fraction)
+                if got is None:
+                    return np.array([1e6, 1e6, 1e6])
+                return np.array([got[0] - self.anchor[0],
+                                 got[1] - self.anchor[1],
+                                 weight * (self.st.theta + float(u[1]) - want)])
+        else:
+            def residual(t):
+                got = _point(self.st, self.u0 + self.basis @ t, self.fraction)
+                if got is None:
+                    return np.array([1e6, 1e6])
+                return np.array([got[0] - tx, got[1] - ty])
+
         # from where it is, and from the arc that goes straight to the cursor
         starts = [np.zeros(self.basis.shape[1])]
-        seed = arc_seed(self.st, target, self.fraction)
+        seed = None if self.aim == "turn" else arc_seed(self.st, target,
+                                                        self.fraction)
         if seed is not None:
             starts.append(self.basis.T @ (seed - self.u0))
 
@@ -303,9 +356,7 @@ class Drag:
             if not np.isfinite(trial).all():
                 continue
             trial = self._feasible(trial, scale)
-            got = _point(self.st, self.u0 + self.basis @ trial, self.fraction)
-            miss = math.inf if got is None else math.hypot(got[0] - tx,
-                                                           got[1] - ty)
+            miss = float(np.linalg.norm(residual(trial)))
             if miss < best:
                 t, best = trial, miss
 
@@ -328,7 +379,10 @@ class Drag:
 
         u = self.u0 + self.basis @ t
         reached = _point(self.st, u, self.fraction)
-        missed = math.hypot(reached[0] - tx, reached[1] - ty)
+        if self.aim == "turn":
+            missed = abs(self.st.theta + float(u[1]) - want)
+        else:
+            missed = math.hypot(reached[0] - tx, reached[1] - ty)
         return values, reached, missed, segment
 
     def _readback(self, values, u):
@@ -356,8 +410,13 @@ class Drag:
             return None
         want = _point(self.st, u, self.fraction)
         here = grab_point(got, self.fraction)
-        gap = math.dist(here, want)
-        return got if gap <= FAITHFUL_TOL * max(1.0, abs(u[0])) else None
+        if math.dist(here, want) > FAITHFUL_TOL * max(1.0, abs(u[0])):
+            return None
+        # and the same for where it ends up pointing: a turn is a gesture of
+        # its own now, and a shape that agrees about the point while winding
+        # a different way to get there is the fold under another name
+        turn = abs((got.end.theta - self.st.theta) - float(u[1]))
+        return got if turn <= FAITHFUL_TOL * max(1.0, abs(float(u[1]))) else None
 
     def _values(self, u):
         """The numbers that produce this shape, in the quantities the slots

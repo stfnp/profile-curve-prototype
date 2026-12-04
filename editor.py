@@ -14,6 +14,8 @@ given ItemIgnoresTransformations.
     wheel         zoom about the cursor
     middle drag   pan
     Home          fit the profile
+    drag a node   move it; on a spiral the direction out of it is held
+    drag a lever  turn the direction out of a node, leaving it where it is
     arrows        nudge the selected dimension (Shift x10, Ctrl /10);
                   a radius steps by curvature, up for a larger radius
     Del           delete the selected dimension, or else the segment
@@ -46,7 +48,7 @@ from constraints import (CONTINUABLE, KIND_OF_COUNT, RADIUS_QUANTITIES,
 from dimensions import (AngleItem, AnnotationItem, ContinuityItem,
                         PositionItem, RadiusItem, annotation_items,
                         span_geometry)
-from shaping import grab_point
+from shaping import free_slots, grab_point
 from inspector import SegmentInspector
 from model import ProfileModel, stepped
 from profile import evaluate
@@ -69,7 +71,10 @@ TARGET = QColor("#2f7fd4")
 SNAP_PX = 26.0            # how close a drop has to be to settle on a node
 DRAG_SLOP_PX = 4.0        # a press that moves less than this is a click
 PLUS_AHEAD_PX = 26.0      # how far past the tip the "+" sits, along the tangent
+TURN_OUT_PX = 24.0        # ... and how far out the turn lever's knob sits
+PLUS_CLEAR_PX = 46.0      # the "+" moves out when a lever shares its ray
 BAND_PX = 3.0             # miss by more than this and the drag says so
+TURN_SLACK_DEG = 0.25     # ... and the same for a turn, in degrees
 GRAB_ENDS = 0.2           # a segment is grabbed no nearer its start than this
 OFF_CURVE_PX = 110.0      # further than this from the profile abandons the drag
 PULL_OFF_PX = 26.0        # how far a "=" has to leave its node to come off it
@@ -168,6 +173,74 @@ class NodeItem(QGraphicsEllipseItem):
         reach = max(self.GRAB_PX, self.rect().width() / 2)
         path.addEllipse(QPointF(0.0, 0.0), reach, reach)
         return path
+
+
+class TurnHandleItem(QGraphicsItem):
+    """The lever that turns a node without moving it.
+
+    It points the way the segment leaves the node, which is the thing it
+    sets: swing it round and the exit direction follows, while the node
+    itself stays where it is.
+
+    It is only drawn where there is room for it. A segment carrying three
+    plain numbers spends two on the position of its end and has one left
+    over for the direction, so the two gestures divide cleanly -- drag the
+    node to move it, drag the lever to turn it. With fewer numbers there is
+    nothing left to turn with, and no lever appears.
+    """
+
+    R = 5.0                   # the knob
+    GRAB = 10.0               # ... and how far out it answers the mouse
+
+    def __init__(self, node, segment):
+        super().__init__()
+        self.node, self.segment = node, segment
+        self.offset = QPointF(TURN_OUT_PX, 0.0)   # from the node, in PIXELS
+        self.setFlag(QGraphicsItem.ItemIgnoresTransformations, True)
+        self.setZValue(6)                   # above the nodes, below the "+"
+        self.setAcceptHoverEvents(True)
+        self.setCursor(Qt.OpenHandCursor)
+        self.setToolTip("Turn the end of this segment. The node stays where "
+                        "it is.")
+
+    def aim(self, theta):
+        """Lay the lever along the tangent. Screen y runs the other way."""
+        self.prepareGeometryChange()
+        self.offset = QPointF(math.cos(theta) * TURN_OUT_PX,
+                              -math.sin(theta) * TURN_OUT_PX)
+
+    def boundingRect(self):
+        reach = TURN_OUT_PX + self.GRAB + 2
+        return QRectF(-reach, -reach, 2 * reach, 2 * reach)
+
+    def shape(self):
+        path = QPainterPath()
+        path.addEllipse(self.offset, self.GRAB, self.GRAB)
+        return path
+
+    def paint(self, painter, option, widget=None):
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        # in the node's colour, not the curve's: it lies along the tangent,
+        # so in the curve's blue it would read as part of the curve rather
+        # than as a thing to take hold of
+        pen = QPen(SELECTED)
+        pen.setWidthF(1.3)
+        painter.setPen(pen)
+        painter.setBrush(Qt.NoBrush)
+
+        # a stem and a knob, and nothing else: the stem lies along the way
+        # out of the node, which is the thing being set, and anything drawn
+        # around the knob to say "this turns" only read as clutter at this
+        # size. The cursor and the tooltip say it instead.
+        #
+        # the stem, from clear of the node out to the knob
+        far = math.hypot(self.offset.x(), self.offset.y()) or 1.0
+        ux, uy = self.offset.x() / far, self.offset.y() / far
+        painter.drawLine(QPointF(ux * (NODE_PX + 3), uy * (NODE_PX + 3)),
+                         QPointF(self.offset.x() - ux * self.R,
+                                 self.offset.y() - uy * self.R))
+        painter.setBrush(QBrush(BG))
+        painter.drawEllipse(self.offset, self.R, self.R)
 
 
 class AddItem(QGraphicsItem):
@@ -428,6 +501,8 @@ class ProfileView(QGraphicsView):
         for item in self.items(view_pos.toPoint()):
             if isinstance(item, AddItem):
                 return ("add", item, None)      # a button, not a handle
+            if isinstance(item, TurnHandleItem):
+                return ("turn", item, None)
             if isinstance(item, AnnotationItem):
                 local = self.item_local(item, view_pos)
                 if local is not None and item.grab_at(local):
@@ -804,6 +879,9 @@ class EditorWindow(QMainWindow):
                 # the node is the END of the segment before it, and moving it
                 # is that segment reshaped to finish somewhere else
                 return self._shape_drag_start(what - 1, 1.0)
+            if kind == "turn":
+                # the node stays; what moves is the way the curve leaves it
+                return self._shape_drag_start(what.segment, 1.0, aim="turn")
             if kind == "shape":
                 return self._shape_drag_start(what, None, where)
             item = what
@@ -846,7 +924,7 @@ class EditorWindow(QMainWindow):
         # and cannot move, so a grab there would be a drag that does nothing
         return min(1.0, max(GRAB_ENDS, near))
 
-    def _shape_drag_start(self, i, fraction, point=None):
+    def _shape_drag_start(self, i, fraction, point=None, aim="point"):
         if i < 0:
             self.hint.setText("the profile starts here -- nothing before it "
                               "to reshape")
@@ -855,7 +933,7 @@ class EditorWindow(QMainWindow):
             return False
         if fraction is None:
             fraction = self._fraction_at(i, point)
-        drag = self.model.begin_shape(i, fraction)
+        drag = self.model.begin_shape(i, fraction, aim)
         if not drag:
             self.hint.setText(drag.reason)
             return False
@@ -864,11 +942,18 @@ class EditorWindow(QMainWindow):
         self._live_refresh = True
         self._shape_drag = {"drag": drag, "i": i, "fraction": fraction,
                             "slots": set(drag.slots), "moved": False,
-                            "warn": None}
+                            "warn": None, "aim": aim}
         self.apply_filter()
         names = ", ".join(self.model.segments[i].constraints[k].quantity
                           for k in drag.slots)
-        self.hint.setText(f"dragging changes {names}")
+        if aim == "turn":
+            self.hint.setText(f"turning the end of segment {i} -- the node "
+                              f"stays put; {names} follow")
+        elif drag.holds_turn:
+            self.hint.setText(f"dragging changes {names}, keeping the "
+                              f"direction it leaves by")
+        else:
+            self.hint.setText(f"dragging changes {names}")
         return True
 
     def _shape_drag_move(self, view_pos):
@@ -880,22 +965,44 @@ class EditorWindow(QMainWindow):
         reached, missed, message = self.model.live_shape(
             state["drag"], (cursor.x(), cursor.y()))
         state["moved"] = True
+        turning = state["aim"] == "turn"
 
         # where the grabbed point actually IS now, which is not where the
-        # drag asked for when the chain refused it
+        # drag asked for when the chain refused it. A turn misses in degrees
+        # rather than units: the node has not moved, the direction is short.
+        end = self.model.solved[i].end
         here = grab_point(self.model.solved[i], fraction)
-        short = math.hypot(here[0] - cursor.x(), here[1] - cursor.y())
-        state["warn"] = i if (message is not None
-                              or short > BAND_PX * self.view.px) else None
+        if turning:
+            wanted = state["drag"].wanted_angle((cursor.x(), cursor.y()))
+            short = abs(wanted - end.theta)
+            over = short > math.radians(TURN_SLACK_DEG)
+        else:
+            short = math.hypot(here[0] - cursor.x(), here[1] - cursor.y())
+            over = short > BAND_PX * self.view.px
+        state["warn"] = i if (message is not None or over) else None
         self.view.set_band(here, (cursor.x(), cursor.y())
                            if state["warn"] is not None else None)
         self.update_selection()
 
         if message is not None:
             self.hint.setText(message)
+        elif state["warn"] is not None and turning:
+            self.hint.setText(f"segment {i} will not turn that far -- "
+                              f"{math.degrees(short):.1f} deg short")
+        elif state["warn"] is not None and state["drag"].holds_turn:
+            self.hint.setText(f"segment {i} will not reach that while leaving "
+                              f"at {math.degrees(end.theta):.2f} deg -- "
+                              f"the lever at the node turns it")
         elif state["warn"] is not None:
             self.hint.setText(f"segment {i} will not reach that -- "
                               f"{len(state['slots'])} value(s) to spend here")
+        elif turning:
+            names = ", ".join(
+                f"{self.model.segments[i].constraints[k].quantity} "
+                f"{float(self.model.segments[i].constraints[k].value):.4g}"
+                for k in sorted(state["slots"]))
+            self.hint.setText(f"leaving at {math.degrees(end.theta):.2f} deg "
+                              f"-- {names}")
         else:
             names = ", ".join(
                 f"{self.model.segments[i].constraints[k].quantity} "
@@ -1551,6 +1658,7 @@ class EditorWindow(QMainWindow):
         self.scene.clear()
         self.seg_items = []
         self.node_items = []
+        self.turn_items = []
         self.dim_items = []
 
         for i, s in enumerate(self.model.solved):
@@ -1573,6 +1681,19 @@ class EditorWindow(QMainWindow):
             dot.setPos(nx, ny)
             self.scene.addItem(dot)
             self.node_items.append(dot)
+
+        # a lever on every node whose segment has a number to spare for the
+        # direction. Which of them is shown is a matter of selection, done in
+        # update_selection(); building them all keeps that to a flag.
+        for i, s in enumerate(self.model.solved):
+            if len(free_slots(self.model.segments[i], i)) < 3:
+                continue
+            handle = TurnHandleItem(i + 1, i)
+            handle.setPos(s.end.x, s.end.y)
+            handle.aim(s.end.theta)
+            handle.setVisible(False)
+            self.scene.addItem(handle)
+            self.turn_items.append(handle)
 
         self.add_item = AddItem()
         self.scene.addItem(self.add_item)
@@ -1620,9 +1741,14 @@ class EditorWindow(QMainWindow):
             return
         # with nothing yet, it waits at the start, where the profile begins
         state = self.model.solved[-1].end if self.model.solved else self.model.start
+        # both want the tangent ahead of the last node: where a lever is out
+        # there too, the "+" goes beyond it rather than on top of it
+        last = len(self.model.solved) - 1
+        shared = any(h.segment == last and h.isVisible() for h in self.turn_items)
+        ahead = PLUS_CLEAR_PX if shared else PLUS_AHEAD_PX
         self.add_item.prepareGeometryChange()
-        self.add_item.offset = QPointF(math.cos(state.theta) * PLUS_AHEAD_PX,
-                                       -math.sin(state.theta) * PLUS_AHEAD_PX)
+        self.add_item.offset = QPointF(math.cos(state.theta) * ahead,
+                                       -math.sin(state.theta) * ahead)
         self.add_item.setPos(state.x, state.y)
         self.add_item.update()
 
@@ -1640,6 +1766,10 @@ class EditorWindow(QMainWindow):
         for k, dot in enumerate(self.node_items):
             on_sel = sel is not None and k in (sel, sel + 1)
             dot.setBrush(QBrush(SELECTED if on_sel else NODE))
+        # one lever at a time: the selected segment's. All of them at once
+        # would be as much clutter as all the measurements at once.
+        for handle in self.turn_items:
+            handle.setVisible(handle.segment == sel)
         self.apply_filter()
         for _, item in self.dim_items:
             item.update()

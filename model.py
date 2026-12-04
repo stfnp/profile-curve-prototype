@@ -606,8 +606,12 @@ class ProfileModel:
         self._notify()
         return True
 
-    def begin_shape(self, i, fraction):
+    def begin_shape(self, i, fraction, aim="point"):
         """Take hold of segment i, a fraction of the way along it.
+
+        `aim` says what the gesture moves: "point" puts the grabbed point
+        where the cursor is, "turn" holds it still and points the end of the
+        segment at the cursor instead.
 
         The grab is built once and kept for the whole gesture. Nothing
         upstream of the segment can move while it runs, so the hold stays
@@ -615,7 +619,7 @@ class ProfileModel:
         from the last one makes the drag path-independent: go out and come
         back and the profile is exactly where it began.
         """
-        return Drag(self.start, self.segments, self.solved, i, fraction)
+        return Drag(self.start, self.segments, self.solved, i, fraction, aim)
 
     def live_shape(self, drag, target):
         """Try a drag position. Adopts it if the whole profile still solves.

@@ -42,6 +42,16 @@ it was and the split is refused if anything moved.
 The editor draws every constraint on the canvas the way a technical drawing
 would, and most of them can be dragged.
 
+Where a segment carries three plain numbers -- a spiral, usually -- the end
+of it has two gestures rather than one. A point in the plane asks for two
+numbers and leaves the third over; spent on an arbitrary constraint it goes
+into the direction the curve leaves by, which then swings about as the node
+is dragged and takes the whole downstream profile with it. So the third is
+spent on holding that direction instead: dragging the node moves it and
+nothing pivots. Turning it is a gesture of its own, on a small lever at the
+node, which holds the node still and moves the direction -- the same three
+numbers divided the other way.
+
 | file | what it holds |
 | --- | --- |
 | `profile.py` | the solver: one segment at a time, in (L, dtheta, A) |
