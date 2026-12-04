@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (QApplication, QComboBox, QDoubleSpinBox,
                                QSizePolicy, QWidget)
 
 from constraints import (CONTINUABLE, KIND_OF_COUNT, QUANTITIES,
-                         RADIUS_QUANTITIES, measure)
+                         RADIUS_QUANTITIES, is_continuous, measure)
 from model import NUDGE_STEP
 
 
@@ -134,8 +134,7 @@ class SegmentInspector(QWidget):
             return None
         return (i, len(self.model.segments),
                 tuple((con.quantity, callable(con.value),
-                       con.quantity in CONTINUABLE
-                       and reference_of(con, i) == i)
+                       is_continuous(con, i))
                       for con in self.model.segments[i].constraints))
 
     def _sync(self):
@@ -232,8 +231,13 @@ class SegmentInspector(QWidget):
             self.grid.addWidget(drop, row, 4)
 
             radius = con.quantity in RADIUS_QUANTITIES
-            continuous = (radius and con.quantity in CONTINUABLE
-                          and reference_of(con, i) == i)
+            # the same question the canvas asks, asked the same way. A
+            # reference that was never written is the quantity's default,
+            # which for every radius is node 0 -- and on segment 0 that node
+            # is also where the segment begins, so resolving the default
+            # first would read a plain value there as a join, and the panel
+            # would say "continuous" over a canvas drawing an arrow.
+            continuous = is_continuous(con, i)
             reference = QComboBox()
             if radius and con.quantity not in CONTINUABLE:
                 # radius_end is always a number: continuity at the far node is

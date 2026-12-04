@@ -441,9 +441,10 @@ class ProfileModel:
         if quantity in CONTINUABLE and is_continuous(old, i):
             cons[slot] = Constraint(quantity, 0.0, i)        # stay continuous
         else:
-            # any radius that is not continuous is absolute; other quantities
-            # keep whatever node they were measured against
-            ref = 0 if quantity in RADIUS_QUANTITIES else old.reference
+            # any radius that is not continuous is absolute -- node 0, left
+            # unwritten so that on segment 0 it cannot be read back as the
+            # join it is not. Other quantities keep the node they had.
+            ref = None if quantity in RADIUS_QUANTITIES else old.reference
             cons[slot] = Constraint(
                 quantity, measure(quantity, ref, i, self.segments, self.start,
                                   self.solved), ref)
@@ -477,9 +478,15 @@ class ProfileModel:
         if continuous:
             cons[slot] = Constraint(quantity, 0.0, i)
         else:
+            # measured from node 0, written as the default rather than as a
+            # node index. The two say the same thing -- every radius defaults
+            # to node 0 -- but on segment 0 node 0 IS where the segment
+            # begins, and a WRITTEN reference there is how continuity is
+            # spelled. Writing it would hand back the very join being
+            # switched off.
             cons[slot] = Constraint(
                 quantity, measure(quantity, 0, i, self.segments, self.start,
-                                  self.solved), 0)
+                                  self.solved), None)
         return self._commit(self._with_constraints(i, cons), "radius mode")
 
     def set_reference(self, i, slot, reference):
