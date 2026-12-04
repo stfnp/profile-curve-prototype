@@ -16,12 +16,48 @@ through the model's transactional commit and comes back as a message.
 """
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (QComboBox, QGridLayout, QLabel, QLineEdit,
-                               QPushButton,
+from PySide6.QtWidgets import (QApplication, QComboBox, QDoubleSpinBox,
+                               QGridLayout, QLabel, QLineEdit, QPushButton,
                                QSizePolicy, QWidget)
 
 from constraints import (CONTINUABLE, KIND_OF_COUNT, QUANTITIES,
                          RADIUS_QUANTITIES, measure)
+from model import NUDGE_STEP
+
+
+class ValueBox(QDoubleSpinBox):
+    """A value with arrows, stepping exactly as the arrow keys on the canvas.
+
+    The arrows do not change the box. They ask the model to nudge the slot,
+    and the box shows whatever the model then holds -- so a step that will
+    not solve is refused with a message instead of leaving a number on screen
+    that the profile does not have. It also means the two ways of stepping a
+    value are one piece of code: same step per quantity, same run-merged undo,
+    same guard against writing a radius of 0 where that would read as a join.
+    """
+
+    def __init__(self, on_step, on_typed, step):
+        super().__init__()
+        self.setRange(-1e9, 1e9)
+        self.setDecimals(4)
+        self.setSingleStep(step)
+        self.setKeyboardTracking(False)     # commit on Enter, not per digit
+        self.setAlignment(Qt.AlignRight)
+        self._on_step = on_step
+        self.editingFinished.connect(lambda: on_typed(self.value()))
+
+    def textFromValue(self, value):
+        # the %g of the old line edit: no trailing zeros on a round number
+        return f"{value:g}"
+
+    def stepBy(self, steps):
+        scale = 1.0
+        keys = QApplication.keyboardModifiers()
+        if keys & Qt.ShiftModifier:
+            scale *= 10.0
+        if keys & Qt.ControlModifier:
+            scale /= 10.0
+        self._on_step(steps, scale)
 
 UNITS = {"angle": "deg", "length": "", "x": "", "y": "",
          "radius": "radius, 0 = straight",
@@ -65,6 +101,8 @@ class SegmentInspector(QWidget):
         self.model = model
         self.on_message = on_message
         self.index = None
+        self._rows = []        # the widgets of each slot, for updating in place
+        self._built = None     # the shape they were built for
         self.grid = QGridLayout(self)
         self.grid.setContentsMargins(0, 6, 0, 0)
         self.grid.setHorizontalSpacing(6)
@@ -78,7 +116,54 @@ class SegmentInspector(QWidget):
         self.index = index
         self.rebuild()
 
+    def _shape(self):
+        """What the form LOOKS like, as against what it says.
+
+        Two states of the same shape want the same widgets, so the form can
+        be brought up to date rather than torn down and built again. That
+        matters now the values have arrows: a step is a model change, and a
+        rebuild would destroy the very button being clicked -- and with it
+        the focus, and any hope of holding the arrow down.
+        """
+        i = self.index
+        if i is None or i >= len(self.model.segments):
+            return None
+        return (i, len(self.model.segments),
+                tuple((con.quantity, callable(con.value),
+                       con.quantity in CONTINUABLE
+                       and reference_of(con, i) == i)
+                      for con in self.model.segments[i].constraints))
+
+    def _sync(self):
+        """Put the current numbers into the widgets already on screen."""
+        i = self.index
+        if not self._rows or i is None or i >= len(self.model.segments):
+            return False
+        seg = self.model.segments[i]
+        if len(self._rows) != len(seg.constraints):
+            return False
+        for slot, con in enumerate(seg.constraints):
+            row = self._rows[slot]
+            for widget in row.values():
+                widget.blockSignals(True)
+            row["quantity"].setCurrentText(con.quantity)
+            reference = row["reference"]
+            if reference.isEnabled() and reference.count() > 2:
+                current = reference_of(con, i)
+                for k in range(reference.count()):
+                    if same_reference(reference.itemData(k), current, i):
+                        reference.setCurrentIndex(k)
+                        break
+            value = row["value"]
+            if isinstance(value, ValueBox):
+                value.setValue(float(con.value))
+            for widget in row.values():
+                widget.blockSignals(False)
+        return True
+
     def _clear(self):
+        self._rows = []
+        self._built = None
         while self.grid.count():
             item = self.grid.takeAt(0)
             w = item.widget()
@@ -104,6 +189,9 @@ class SegmentInspector(QWidget):
     # ---- building ---------------------------------------------------------
 
     def rebuild(self):
+        shape = self._shape()
+        if shape is not None and shape == self._built and self._sync():
+            return
         self._clear()
         i = self.index
         if i is None or i >= len(self.model.segments):
@@ -170,7 +258,15 @@ class SegmentInspector(QWidget):
                         lambda: self.model.set_reference(i, s, w.currentData())))
             self.grid.addWidget(reference, row, 2)
 
-            value = QLineEdit()
+            if continuous or callable(con.value):
+                value = QLineEdit()
+            else:
+                value = ValueBox(
+                    lambda steps, scale, i=i, s=slot: self._apply(
+                        lambda: self.model.nudge(i, s, steps, scale)),
+                    lambda number, i=i, s=slot: self._apply(
+                        lambda: self.model.set_value(i, s, number)),
+                    NUDGE_STEP.get(con.quantity, 1.0))
             if continuous:
                 # nothing to type: the radius is whatever arrives. Show it, so
                 # the field still says what the geometry is, but greyed out.
@@ -186,13 +282,12 @@ class SegmentInspector(QWidget):
                 value.setToolTip("Computed by a function. Change the quantity or "
                                  "the reference to replace it with a number.")
             else:
-                value.setText(f"{float(con.value):g}")
-                value.setAlignment(Qt.AlignRight)
-                value.editingFinished.connect(
-                    lambda i=i, s=slot, w=value: self._value_entered(i, s, w))
+                value.setValue(float(con.value))
             unit = UNITS.get(con.quantity, "")
             value.setToolTip(value.toolTip() or (f"in {unit}" if unit else ""))
             self.grid.addWidget(value, row, 3)
+            self._rows.append({"quantity": quantity, "reference": reference,
+                               "value": value})
 
         row = len(seg.constraints)
         more = QPushButton("+ dimension")
@@ -208,12 +303,5 @@ class SegmentInspector(QWidget):
         self.grid.setColumnStretch(1, 2)
         self.grid.setColumnStretch(2, 2)
         self.grid.setColumnStretch(3, 1)
+        self._built = shape
 
-    def _value_entered(self, i, slot, widget):
-        try:
-            value = float(widget.text().replace(",", "."))
-        except ValueError:
-            self.on_message(f"{widget.text()!r} is not a number")
-            self.rebuild()
-            return
-        self._apply(lambda: self.model.set_value(i, slot, value))

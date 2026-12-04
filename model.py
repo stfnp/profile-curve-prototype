@@ -58,6 +58,14 @@ SPLIT_FORM = {"line": ("length",),
               "arc": ("radius", "length"),
               "spiral": ("radius_start", "radius_end", "length")}
 SPLIT_MARGIN = 0.05          # how far from either end a cut is kept
+
+# What one press of an arrow key is worth, in the unit the value is written
+# in: model units for a length, a position or a radius, degrees for an angle.
+# A radius steps in radius, so the number on screen moves by exactly what the
+# key says -- the geometric effect of a step is then much larger on a tight
+# curve than on a flat one, which is the price of the number behaving.
+NUDGE_STEP = {"angle": 1.0, "length": 1.0, "x": 1.0, "y": 1.0,
+              "radius": 1.0, "radius_start": 1.0, "radius_end": 1.0}
 SPLIT_TOL = 1e-6             # a node that moves more than this is a failure
 
 
@@ -105,6 +113,7 @@ class ProfileModel:
         self._undo = []
         self._redo = []
         self._live = None
+        self._nudging = None   # (segment, slot) of a run of arrow-key nudges
 
     # ---- notification -----------------------------------------------------
 
@@ -124,7 +133,7 @@ class ProfileModel:
     def total_length(self):
         return sum(s.L for s in self.solved)
 
-    def _commit(self, candidate, what="edit"):
+    def _commit(self, candidate, what="edit", merge=False):
         """Solve `candidate` and adopt it only if the whole profile solves.
 
         Nothing is mutated until the solve has succeeded, so there is no broken
@@ -137,8 +146,13 @@ class ProfileModel:
         if error is not None:
             i, msg = error
             return f"{what} refused: segment {i} does not solve -- {msg}"
-        self._undo.append((list(self.segments), self.solved))
+        if not merge:
+            # merging means the entry already on top is the state this run of
+            # edits began from, so adding another would only make undo walk
+            # back through the middle of one gesture
+            self._undo.append((list(self.segments), self.solved))
         self._redo.clear()          # a fresh edit invalidates the redo history
+        self._nudging = None        # any other edit ends a run of nudges
         self.segments, self.solved, self.error = candidate, solved, None
         self._notify()
         return None
@@ -341,6 +355,47 @@ class ProfileModel:
         cons = list(self.segments[i].constraints)
         cons[slot] = replace(cons[slot], value=float(value))
         return self._commit(self._with_constraints(i, cons), "value")
+
+    def end_nudge_run(self):
+        """Break a run of nudges, so the next one starts its own undo entry.
+
+        The model cannot see the selection change that ought to end a run --
+        selecting is not an edit -- so the window says when.
+        """
+        self._nudging = None
+
+    def nudge(self, i, slot, steps, scale=1.0):
+        """Move a slot's value by `steps` of whatever a step means for it.
+
+        Consecutive nudges of the SAME slot share one undo entry, so holding
+        an arrow key down is one thing to take back rather than forty. Any
+        other edit ends the run.
+        """
+        con = self.segments[i].constraints[slot]
+        if is_continuous(con, i):
+            return ("this radius is continuous -- give it a value of its own "
+                    "to nudge it")
+        if callable(con.value):
+            return "this one is worked out by a function, so there is no " \
+                   "number to nudge"
+
+        step = steps * NUDGE_STEP.get(con.quantity, 1.0) * scale
+        value = float(con.value) + step
+        if (value == 0.0 and con.reference == i
+                and con.quantity in CONTINUABLE):
+            # a radius of 0 is straight, but on a slot measured from its own
+            # start node it is how continuity is spelled, so step past it
+            # rather than turn a value into a join behind the user's back
+            value += step
+
+        cons = list(self.segments[i].constraints)
+        cons[slot] = replace(cons[slot], value=value)
+        run = self._nudging == (i, slot)
+        message = self._commit(self._with_constraints(i, cons), "nudge",
+                               merge=run)
+        if message is None:
+            self._nudging = (i, slot)     # _commit cleared it; this is the run
+        return message
 
     def set_quantity(self, i, slot, quantity):
         """Swap what the slot measures, keeping the geometry where it is."""
@@ -598,6 +653,7 @@ class ProfileModel:
     def undo(self):
         if not self._undo:
             return False
+        self._nudging = None     # a fresh nudge starts its own entry
         self._redo.append((list(self.segments), self.solved))
         self.segments, self.solved = self._undo.pop()
         self.error = None           # only solved states ever reach the stacks
@@ -607,6 +663,7 @@ class ProfileModel:
     def redo(self):
         if not self._redo:
             return False
+        self._nudging = None     # a fresh nudge starts its own entry
         self._undo.append((list(self.segments), self.solved))
         self.segments, self.solved = self._redo.pop()
         self.error = None

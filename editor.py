@@ -14,6 +14,9 @@ given ItemIgnoresTransformations.
     wheel         zoom about the cursor
     middle drag   pan
     Home          fit the profile
+    arrows        nudge the selected dimension (Shift x10, Ctrl /10)
+    Del           delete the selected dimension, or else the segment
+    Ctrl+Z / Y    undo, redo
 
     python editor.py                 open the window on a small demo profile
     python editor.py --empty         open it on a blank canvas instead
@@ -294,7 +297,7 @@ class ProfileView(QGraphicsView):
     """A QGraphicsView in model coordinates: x right, y up, uniform scale."""
 
     def __init__(self, scene, on_cursor=None, on_pick=None, on_scale=None,
-                 on_edit=None, on_handle=None, on_menu=None):
+                 on_edit=None, on_handle=None, on_menu=None, on_nudge=None):
         super().__init__(scene)
         self._pan = None
         self._on_cursor = on_cursor
@@ -302,7 +305,8 @@ class ProfileView(QGraphicsView):
         self._on_scale = on_scale
         self._on_edit = on_edit
         self._on_handle = on_handle       # (phase, item, view_pos)
-        self._on_menu = on_menu           # (item, global_pos)
+        self._on_menu = on_menu
+        self._on_nudge = on_nudge           # (item, global_pos)
         self._dragging = False
         self._armed = None                # (grab, where) pressed, not yet moved
         self._band = None                 # the dashed line out to the cursor
@@ -511,10 +515,19 @@ class ProfileView(QGraphicsView):
             return
         super().mouseReleaseEvent(event)
 
+    NUDGE_KEYS = {Qt.Key_Up: 1, Qt.Key_Right: 1,
+                  Qt.Key_Down: -1, Qt.Key_Left: -1}
+
     def keyPressEvent(self, event):
         if event.key() == Qt.Key_Home:
             self.fit()
             return
+        steps = self.NUDGE_KEYS.get(event.key())
+        if steps is not None and self._on_nudge is not None:
+            # only when it was taken: otherwise the arrows go on scrolling
+            # the canvas, which is what they do when nothing is selected
+            if self._on_nudge(steps, event.modifiers()):
+                return
         super().keyPressEvent(event)
 
     def fit(self, rect=None):
@@ -555,6 +568,7 @@ class EditorWindow(QMainWindow):
                                 on_scale=self.rebuild_dimensions,
                                 on_edit=self.edit_dimension,
                                 on_menu=self.show_menu,
+                                on_nudge=self.nudge_dimension,
                                 on_handle=self.handle_drag)
         # parented to the view, not its viewport: the viewport repaints the
         # scene over anything placed inside it
@@ -1242,6 +1256,35 @@ class EditorWindow(QMainWindow):
         self._set_radius_mode(drag["segment"], drag["slot"],
                               drag["to_continuous"])
 
+    def nudge_dimension(self, steps, modifiers=Qt.NoModifier):
+        """Arrow keys on the selected dimension, by one step of its own size.
+
+        Shift makes a step ten times as big and Ctrl a tenth, which is the
+        usual pair and means tuning never needs the keyboard twice. Returns
+        whether the keystroke was taken: with no dimension selected the
+        arrows stay what they were, which is scrolling the canvas.
+        """
+        if self.picked_mark is None:
+            return False
+        i, slot = self.picked_mark
+        if i >= len(self.model.segments):
+            return False
+        scale = 1.0
+        if modifiers & Qt.ShiftModifier:
+            scale *= 10.0
+        if modifiers & Qt.ControlModifier:
+            scale /= 10.0
+
+        quantity = self.model.segments[i].constraints[slot].quantity
+        message = self.model.nudge(i, slot, steps, scale)
+        if message:
+            self.hint.setText(message)
+            return True
+        con = self.model.segments[i].constraints[slot]
+        unit = " deg" if quantity == "angle" else ""
+        self.hint.setText(f"{quantity} = {float(con.value):.4g}{unit}")
+        return True
+
     def _set_quantity(self, i, slot, quantity):
         """Swap what a slot measures. The geometry stays, the value is retaken
         against it, so this never moves the profile."""
@@ -1356,7 +1399,12 @@ class EditorWindow(QMainWindow):
             self._insert_at(len(self.model.segments))   # it means "at the end"
             return
         mark = isinstance(item, AnnotationItem)
+        was = self.picked_mark
         self.picked_mark = (item.segment, item.slot) if mark else None
+        if self.picked_mark != was:
+            # a run of arrow-key nudges belongs to one dimension while it
+            # stays selected; picking another one ends it
+            self.model.end_nudge_run()
         if item is None:
             self.table.clearSelection()
         else:
