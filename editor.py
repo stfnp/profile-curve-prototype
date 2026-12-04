@@ -62,6 +62,8 @@ SELECTED = QColor("#111827")
 
 SEGMENT = QColor("#2f7fd4")          # the profile; selection shows as width alone
 WARN = QColor("#c2410c")             # a drag the geometry will not follow
+HANDLE = QColor("#111827")           # the turn lever: furniture, not geometry
+ADD = QColor("#1f9d55")              # the "+" that adds a segment
 
 PX_PER_GRID = 48          # aim for roughly this many pixels between grid lines
 START_SCALE = 8.0         # pixels per model unit on opening
@@ -71,8 +73,9 @@ TARGET = QColor("#2f7fd4")
 SNAP_PX = 26.0            # how close a drop has to be to settle on a node
 DRAG_SLOP_PX = 4.0        # a press that moves less than this is a click
 PLUS_AHEAD_PX = 26.0      # how far past the tip the "+" sits, along the tangent
-TURN_OUT_PX = 24.0        # ... and how far out the turn lever's knob sits
-PLUS_CLEAR_PX = 46.0      # the "+" moves out when a lever shares its ray
+TURN_OUT_PX = 54.0        # ... and how far out along it the lever's knob sits
+PLUS_CLEAR_PX = 80.0      # the "+" moves past the lever when they share a ray
+                          # -- far enough out that the two grab circles miss
 BAND_PX = 3.0             # miss by more than this and the drag says so
 TURN_SLACK_DEG = 0.25     # ... and the same for a turn, in degrees
 GRAB_ENDS = 0.2           # a segment is grabbed no nearer its start than this
@@ -189,7 +192,7 @@ class TurnHandleItem(QGraphicsItem):
     nothing left to turn with, and no lever appears.
     """
 
-    R = 5.0                   # the knob
+    R = 4.0                   # the knob
     GRAB = 10.0               # ... and how far out it answers the mouse
 
     def __init__(self, node, segment):
@@ -220,10 +223,10 @@ class TurnHandleItem(QGraphicsItem):
 
     def paint(self, painter, option, widget=None):
         painter.setRenderHint(QPainter.Antialiasing, True)
-        # in the node's colour, not the curve's: it lies along the tangent,
-        # so in the curve's blue it would read as part of the curve rather
-        # than as a thing to take hold of
-        pen = QPen(SELECTED)
+        # not the curve's blue: it lies along the tangent, and in blue it
+        # would read as part of the curve rather than as a thing to take hold
+        # of. The knob is a ring, so what runs under it stays visible.
+        pen = QPen(HANDLE)
         pen.setWidthF(1.3)
         painter.setPen(pen)
         painter.setBrush(Qt.NoBrush)
@@ -239,8 +242,7 @@ class TurnHandleItem(QGraphicsItem):
         painter.drawLine(QPointF(ux * (NODE_PX + 3), uy * (NODE_PX + 3)),
                          QPointF(self.offset.x() - ux * self.R,
                                  self.offset.y() - uy * self.R))
-        painter.setBrush(QBrush(BG))
-        painter.drawEllipse(self.offset, self.R, self.R)
+        painter.drawEllipse(self.offset, self.R, self.R)   # a ring: see through it
 
 
 class AddItem(QGraphicsItem):
@@ -281,7 +283,7 @@ class AddItem(QGraphicsItem):
 
     def paint(self, painter, option, widget=None):
         painter.setRenderHint(QPainter.Antialiasing, True)
-        pen = QPen(SEGMENT)
+        pen = QPen(ADD)                     # green: it makes something new
         pen.setWidthF(1.4)
         painter.setPen(pen)
         painter.setBrush(QBrush(BG))
@@ -962,10 +964,10 @@ class EditorWindow(QMainWindow):
             return
         i, fraction = state["i"], state["fraction"]
         cursor = self.view.mapToScene(view_pos.toPoint())
-        reached, missed, message = self.model.live_shape(
-            state["drag"], (cursor.x(), cursor.y()))
-        state["moved"] = True
         turning = state["aim"] == "turn"
+        aim = (cursor.x(), cursor.y())
+        reached, missed, message = self.model.live_shape(state["drag"], aim)
+        state["moved"] = True
 
         # where the grabbed point actually IS now, which is not where the
         # drag asked for when the chain refused it. A turn misses in degrees
@@ -973,7 +975,7 @@ class EditorWindow(QMainWindow):
         end = self.model.solved[i].end
         here = grab_point(self.model.solved[i], fraction)
         if turning:
-            wanted = state["drag"].wanted_angle((cursor.x(), cursor.y()))
+            wanted = state["drag"].wanted_angle(aim)
             short = abs(wanted - end.theta)
             over = short > math.radians(TURN_SLACK_DEG)
         else:
