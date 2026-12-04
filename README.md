@@ -62,9 +62,9 @@ pip install PySide6-Essentials numpy scipy
 python editor.py
 ```
 
-It opens with a demo profile so there is something to look at. Two flags:
-`--empty` starts with nothing, and `--shot out.png` renders once and exits,
-which is handy for screenshots.
+It opens on an empty canvas. Two flags: `--demo` loads a small profile that
+covers all three segment types and every quantity there is, and `--shot
+out.png` renders once and exits, which is handy for screenshots.
 
 Install `PySide6-Essentials` rather than the full `PySide6`: the editor only
 uses QtCore, QtGui and QtWidgets, and the full package adds Qt WebEngine —

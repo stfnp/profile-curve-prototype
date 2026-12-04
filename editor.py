@@ -14,12 +14,13 @@ given ItemIgnoresTransformations.
     wheel         zoom about the cursor
     middle drag   pan
     Home          fit the profile
-    arrows        nudge the selected dimension (Shift x10, Ctrl /10)
+    arrows        nudge the selected dimension (Shift x10, Ctrl /10);
+                  a radius steps by curvature, up for a larger radius
     Del           delete the selected dimension, or else the segment
     Ctrl+Z / Y    undo, redo
 
-    python editor.py                 open the window on a small demo profile
-    python editor.py --empty         open it on a blank canvas instead
+    python editor.py                 open the window on an empty canvas
+    python editor.py --demo          open it on a small demo profile instead
     python editor.py --shot out.png  render once and exit (for screenshots)
 """
 
@@ -47,7 +48,7 @@ from dimensions import (AngleItem, AnnotationItem, ContinuityItem,
                         span_geometry)
 from shaping import grab_point
 from inspector import SegmentInspector
-from model import ProfileModel
+from model import ProfileModel, stepped
 from profile import evaluate
 
 BG = QColor("#fbfbfd")
@@ -103,16 +104,44 @@ class SegmentItem(QGraphicsPathItem):
 
 
 class InlineEdit(QLineEdit):
-    """A value box placed over the canvas, on top of a dimension label."""
+    """A value box placed over the canvas, on top of a dimension label.
 
-    def __init__(self, parent, on_commit, on_cancel):
+    It steps with the arrow keys like the panel's spin boxes do, and for the
+    same reason it has to: a QLineEdit ignores Up and Down, so without this
+    they would travel on to the view behind and nudge the dimension there,
+    moving the profile while the box went on showing the old number.
+
+    What it steps is its own text. Nothing is written until Enter, which is
+    what the box means everywhere else -- Esc still abandons the lot.
+    """
+
+    def __init__(self, parent, on_commit, on_cancel, quantity="length"):
         super().__init__(parent)
         self._on_commit, self._on_cancel = on_commit, on_cancel
+        self._quantity = quantity
         self.returnPressed.connect(on_commit)
+
+    def _stepped(self, steps):
+        try:
+            value = float(self.text().replace(",", "."))
+        except ValueError:
+            return False          # not a number yet: leave the typing alone
+        scale = 1.0
+        if self.hasFocus() and QApplication.keyboardModifiers() & Qt.ShiftModifier:
+            scale *= 10.0
+        if QApplication.keyboardModifiers() & Qt.ControlModifier:
+            scale /= 10.0
+        self.setText(f"{stepped(self._quantity, value, steps, scale):g}")
+        self.selectAll()
+        return True
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key_Escape:
             self._on_cancel()
+            return
+        if event.key() in (Qt.Key_Up, Qt.Key_Down):
+            # taken whether or not it steps, so it never reaches the canvas
+            self._stepped(1 if event.key() == Qt.Key_Up else -1)
             return
         super().keyPressEvent(event)
 
@@ -579,6 +608,7 @@ class EditorWindow(QMainWindow):
         self.node_items = []
         self.dim_items = []
         self._editor = None
+        self._editor_at = None    # (segment, slot, quantity) the box edits
         self._ref_drag = None
         self._node_drag = None
         self._shape_drag = None
@@ -616,6 +646,11 @@ class EditorWindow(QMainWindow):
             shortcut = QShortcut(keys, self)
             shortcut.setContext(Qt.WindowShortcut)
             shortcut.activated.connect(action)
+
+        # panning does not rebuild anything, so the box has to be told
+        for bar in (self.view.horizontalScrollBar(),
+                    self.view.verticalScrollBar()):
+            bar.valueChanged.connect(lambda _: self._place_editor())
 
         self.view.fit()
         self.refresh()
@@ -1264,6 +1299,8 @@ class EditorWindow(QMainWindow):
         whether the keystroke was taken: with no dimension selected the
         arrows stay what they were, which is scrolling the canvas.
         """
+        if self._editor is not None:
+            return True        # a value box is open: the keys are its own
         if self.picked_mark is None:
             return False
         i, slot = self.picked_mark
@@ -1354,25 +1391,63 @@ class EditorWindow(QMainWindow):
             return
         self._close_editor()
         index, slot = item.segment, item.slot
+        quantity = self.model.segments[index].constraints[slot].quantity
+        edit = InlineEdit(self.view.viewport(),
+                          lambda: self._commit_dimension(index, slot),
+                          self._close_editor, quantity)
+        edit.setText(f"{item.value:g}")
+        edit.setAlignment(Qt.AlignCenter)
+        # on the window before it is placed: _place_editor works on the open
+        # box, and this IS the open box from here on
+        self._editor, self._editor_at = edit, (index, slot, quantity)
+        self._place_editor(item)
+        edit.selectAll()
+        edit.show()
+        edit.setFocus()
+        self.hint.setText(f"enter a value for {quantity}, arrows to step it, "
+                          f"Esc to cancel")
+
+    def _place_editor(self, item=None):
+        """Put the open value box back over its label.
+
+        The canvas can move under it -- a wheel zooms, a middle drag pans --
+        and a box left where it was opened would be floating over the wrong
+        part of the drawing. Rather than freeze the view while someone is
+        typing, the box follows its mark.
+
+        It cannot hold on to the mark itself: a zoom rebuilds every
+        annotation, because they are laid out in pixels, so the item it was
+        opened on is gone by then. It holds the slot instead and looks the
+        mark up again. If that mark has gone for good, so has the thing being
+        edited, and the box goes with it.
+        """
+        if self._editor is None or self._editor_at is None:
+            return
+        index, slot, quantity = self._editor_at
+        # the slot has to still hold what the box was opened on. Deleting a
+        # dimension shuffles the ones after it down, so the slot can survive
+        # while meaning something else entirely, and a box left open over it
+        # would write a length into what is now an angle
+        segments = self.model.segments
+        if (index >= len(segments) or slot >= len(segments[index].constraints)
+                or segments[index].constraints[slot].quantity != quantity):
+            self._close_editor()
+            return
+        if item is None:
+            item = next((it for i, it in self.dim_items
+                         if i == index and getattr(it, "slot", None) == slot
+                         and hasattr(it, "label_rect")), None)
+            if item is None:
+                self._close_editor()
+                return
         box = item.label_rect()
         origin = self.view.mapFromScene(item.pos())
         rect = QRectF(origin.x() + box.x(), origin.y() + box.y(),
                       box.width(), box.height()).adjusted(-16, -4, 16, 4)
-        edit = InlineEdit(self.view.viewport(),
-                          lambda: self._commit_dimension(index, slot),
-                          self._close_editor)
-        edit.setText(f"{item.value:g}")
-        edit.setAlignment(Qt.AlignCenter)
-        edit.setGeometry(rect.toRect())
-        edit.selectAll()
-        edit.show()
-        edit.setFocus()
-        self._editor = edit
-        self.hint.setText(f"enter a value for "
-                          f"{self.model.segments[index].constraints[slot].quantity}"
-                          ", Esc to cancel")
+        self._editor.setGeometry(rect.toRect())
 
     def _close_editor(self):
+        self._editor_at = None
         editor, self._editor = self._editor, None
         if editor is not None:
             editor.setParent(None)
@@ -1514,6 +1589,7 @@ class EditorWindow(QMainWindow):
             self.scene.addItem(item)
             self.dim_items.append((index, item))
         self.apply_filter()
+        self._place_editor()        # a zoom moved the mark it sits on
 
     def apply_filter(self):
         """Who gets drawn: everything of a checked kind, plus whatever belongs
@@ -1598,7 +1674,7 @@ DEMO = [
 
 
 def load_demo(model):
-    """Open with something to look at, rather than an empty canvas.
+    """The --demo profile: something to look at, rather than empty canvas.
 
     Between them these cover all three segment types, every quantity there is,
     radii both as a value and continuous, and references of all three kinds:
@@ -1617,7 +1693,7 @@ def main(argv):
     crashlog.install()
     app = QApplication(argv)
     win = EditorWindow()
-    if "--empty" not in argv:
+    if "--demo" in argv:
         load_demo(win.model)
         win.table.clearSelection()
     if "--shot" in argv:                       # render once, no event loop

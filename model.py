@@ -27,7 +27,7 @@ import numpy as np
 from constraints import (ALLOWED, CONTINUABLE, DOF, KIND_OF_COUNT,
                          RADIUS_QUANTITIES, Constraint, Segment, State, _a,
                          compile_segments, is_continuous, measure,
-                         solve_profile, to_radius)
+                         solve_profile, to_curvature, to_radius)
 from profile import MAX_TURN_DEG, SegmentError, solve_segment
 from shaping import Drag
 
@@ -60,13 +60,51 @@ SPLIT_FORM = {"line": ("length",),
 SPLIT_MARGIN = 0.05          # how far from either end a cut is kept
 
 # What one press of an arrow key is worth, in the unit the value is written
-# in: model units for a length, a position or a radius, degrees for an angle.
-# A radius steps in radius, so the number on screen moves by exactly what the
-# key says -- the geometric effect of a step is then much larger on a tight
-# curve than on a flat one, which is the price of the number behaving.
-NUDGE_STEP = {"angle": 1.0, "length": 1.0, "x": 1.0, "y": 1.0,
-              "radius": 1.0, "radius_start": 1.0, "radius_end": 1.0}
+# in: model units for a length or a position, degrees for an angle.
+NUDGE_STEP = {"angle": 1.0, "length": 1.0, "x": 1.0, "y": 1.0}
+
+# A radius is the odd one out. Stepping it by a fixed amount is even in the
+# number and wildly uneven in the shape: one unit off a radius of 5 bends the
+# segment right round, one unit off 500 does nothing you can see. So a radius
+# steps in CURVATURE, which is what the shape actually follows -- and by the
+# SAME amount everywhere on the range, which keeps the slack end of the range
+# usable: a step that shrank with the curvature would leave a nearly straight
+# segment crawling, a thousand presses from any curve worth having.
+#
+# The value lands on multiples of the step, so a run of presses walks round
+# curvatures (0.004, 0.003, 0.002 ...) whatever it started from, and comes
+# back along the same numbers.
+#
+# Arrow up raises the number on screen: a radius grows as its curvature falls,
+# so up is a step DOWN in curvature. Keep going and the curvature reaches
+# zero, where the segment is straight, and then bends the other way. That is
+# the one place the number on screen jumps -- a large positive radius to a
+# large negative one -- while the shape passes through straight without a
+# break, which is the whole reason for stepping this way.
+CURVATURE_STEP = 0.001   # what one press is worth, anywhere on the range
+SNAP_TOL = 1e-3          # in steps: how far off the grid still counts as on it
 SPLIT_TOL = 1e-6             # a node that moves more than this is a failure
+
+
+def stepped(quantity, value, steps, scale=1.0):
+    """Where a value lands after `steps` presses of an arrow key.
+
+    The arrow keys on the canvas, the panel's spin boxes and the box over a
+    label all come through here, so the three agree to the last digit.
+
+    A radius is taken to the curvature, moved by whole steps there -- down,
+    since up the radius is down the curvature -- and brought back. A value
+    that was off the grid is pulled onto it by the first press, which is why
+    the rounding is outward: the press has to move the number, not just tidy
+    it.
+    """
+    if quantity not in RADIUS_QUANTITIES:
+        return value + steps * NUDGE_STEP.get(quantity, 1.0) * scale
+    size = CURVATURE_STEP * scale
+    grid = to_curvature(value) / size
+    count = (math.ceil(grid - SNAP_TOL) if steps > 0
+             else math.floor(grid + SNAP_TOL)) - steps
+    return to_radius(round(count * size, 12))
 
 
 def _carry_over(keep, kind):
@@ -379,14 +417,13 @@ class ProfileModel:
             return "this one is worked out by a function, so there is no " \
                    "number to nudge"
 
-        step = steps * NUDGE_STEP.get(con.quantity, 1.0) * scale
-        value = float(con.value) + step
+        value = stepped(con.quantity, float(con.value), steps, scale)
         if (value == 0.0 and con.reference == i
                 and con.quantity in CONTINUABLE):
             # a radius of 0 is straight, but on a slot measured from its own
             # start node it is how continuity is spelled, so step past it
             # rather than turn a value into a join behind the user's back
-            value += step
+            value = stepped(con.quantity, value, steps, scale)
 
         cons = list(self.segments[i].constraints)
         cons[slot] = replace(cons[slot], value=value)

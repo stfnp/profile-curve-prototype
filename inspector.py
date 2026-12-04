@@ -34,6 +34,10 @@ class ValueBox(QDoubleSpinBox):
     that the profile does not have. It also means the two ways of stepping a
     value are one piece of code: same step per quantity, same run-merged undo,
     same guard against writing a radius of 0 where that would read as a join.
+
+    singleStep is only what the widget would do on its own; the real step
+    comes from model.stepped, which moves a radius by curvature rather than
+    by the number on screen.
     """
 
     def __init__(self, on_step, on_typed, step):
