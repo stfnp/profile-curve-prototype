@@ -96,12 +96,20 @@ def _shape(u):
     return L, float((u[1] - u[2]) / L), float((u[1] + u[2]) / L)
 
 
-def _valid(u):
+def _valid(u, scale):
+    """Is this a shape the solver would also accept?
+
+    L_MIN and L_MAX bound the solver's SCALED unknown, L / ref -- they are
+    ratios, not lengths, so they have to be read against the same yardstick
+    the solve will use. Measured against raw model units instead they put a
+    hard ceiling of forty on the length of anything dragged, which is why a
+    segment used to bend freely and refuse to grow.
+    """
     got = _shape(u)
     if got is None:
         return False
     L, k0, k1 = got
-    return (L <= L_MAX
+    return (L_MIN * scale <= L <= L_MAX * scale
             and max_turn(k0, k1, L) <= math.radians(MAX_TURN_DEG) * (1.0 + 1e-9))
 
 
@@ -113,6 +121,40 @@ def _point(st, u, fraction):
     L, k0, k1 = got
     x, y, _, _ = evaluate(st.x, st.y, st.theta, k0, k1, L, fraction * L)
     return float(x[0]), float(y[0])
+
+
+def arc_seed(st, target, fraction):
+    """The plain arc from the start through the target, as (L, dtheta, A).
+
+    There is exactly one circle tangent to the start direction that passes
+    through a given point, and the arc of it that stops there is the shape a
+    drag almost always means. It is worth working out because the search that
+    follows is LOCAL and the map from shape to point is not one to one: the
+    same point is hit again by going the long way round the same circle, half
+    a turn further or more. Started only at the shape it has now, the search
+    settles on one of those whenever the target is on the far side of
+    straight -- a perfectly good root of the residual, a shape the segment is
+    not allowed to take, and nowhere near where the cursor was.
+
+    Returned for the whole segment, not the grabbed part: both length and turn
+    scale with arclength along an arc, so dividing by the fraction grabbed
+    puts the grabbed point on the target.
+    """
+    if fraction <= 0.0:
+        return None
+    dx, dy = target[0] - st.x, target[1] - st.y
+    c, sn = math.cos(st.theta), math.sin(st.theta)
+    a, b = c * dx + sn * dy, -sn * dx + c * dy       # into the start's frame
+    if abs(a) < 1e-12 and abs(b) < 1e-12:
+        return None
+    turn = 2.0 * math.atan2(b, a)
+    if abs(b) <= 1e-12 * max(1.0, abs(a)):
+        length = abs(a)                              # straight at it
+    else:
+        length = abs((a * a + b * b) / (2.0 * b) * turn)
+    if not math.isfinite(length) or length <= 0.0:
+        return None
+    return np.array([length / fraction, turn / fraction, 0.0])
 
 
 def grab_point(solved, fraction):
@@ -127,7 +169,9 @@ class Drag:
 
     Built once when the gesture starts, then asked for a shape on every mouse
     move. Holding it across the drag is what keeps each move a local step from
-    the last one rather than a fresh search.
+    the last one rather than a fresh search -- local, but not only local: see
+    at(), which also tries the arc that goes straight to the cursor, because a
+    purely local search cannot cross from one way round a circle to the other.
     """
 
     def __init__(self, start, segments, solved, i, fraction):
@@ -189,6 +233,42 @@ class Drag:
     def __bool__(self):
         return self.reason is None
 
+    def _scale(self, target):
+        """The yardstick the solver will measure this segment's length by.
+
+        _ref_length() builds it from whatever the segment is told: how far the
+        end has to go, the length it is given, the lengths around it. The drag
+        knows the same things -- the cursor is where the end has to go -- so it
+        can ask for the same number instead of a fixed one.
+        """
+        cand = [self.solved[self.i].L,
+                math.dist((self.st.x, self.st.y), target)]
+        if self.i:
+            cand.append(float(np.mean([h.L for h in self.solved[:self.i]])))
+        cand = [v for v in cand if math.isfinite(v) and v > 1e-12]
+        return max(cand) if cand else 1.0
+
+    def _feasible(self, t, scale):
+        """As far along t as the shape is still one the solver would take.
+
+        Where the whole step is legal this is the step. Where it is not --
+        a drag that would turn the segment past its limit, say -- the old
+        code halved t until something stuck, which could give up most of a
+        legal move to land well short of the limit. Bisecting instead stops
+        AT the limit, so the curve follows the cursor until it genuinely
+        cannot and then holds there. Each trial is one evaluate(), no solve.
+        """
+        if _valid(self.u0 + self.basis @ t, scale):
+            return t
+        lo, hi = 0.0, 1.0              # lo is legal (t = 0 is where it is now)
+        for _ in range(24):
+            mid = 0.5 * (lo + hi)
+            if _valid(self.u0 + self.basis @ (t * mid), scale):
+                lo = mid
+            else:
+                hi = mid
+        return t * lo
+
     def at(self, target):
         """Aim the grabbed point at target.
 
@@ -208,9 +288,26 @@ class Drag:
                 return np.array([1e6, 1e6])
             return np.array([got[0] - tx, got[1] - ty])
 
-        t = np.zeros(self.basis.shape[1])
-        fit = least_squares(residual, t, method="lm", xtol=1e-10, ftol=1e-10)
-        t = np.asarray(fit.x, dtype=float)
+        scale = self._scale(target)
+        # from where it is, and from the arc that goes straight to the cursor
+        starts = [np.zeros(self.basis.shape[1])]
+        seed = arc_seed(self.st, target, self.fraction)
+        if seed is not None:
+            starts.append(self.basis.T @ (seed - self.u0))
+
+        t, best = starts[0], math.inf
+        for t0 in starts:
+            fit = least_squares(residual, t0, method="lm",
+                                xtol=1e-10, ftol=1e-10)
+            trial = np.asarray(fit.x, dtype=float)
+            if not np.isfinite(trial).all():
+                continue
+            trial = self._feasible(trial, scale)
+            got = _point(self.st, self.u0 + self.basis @ trial, self.fraction)
+            miss = math.inf if got is None else math.hypot(got[0] - tx,
+                                                           got[1] - ty)
+            if miss < best:
+                t, best = trial, miss
 
         # Walk back towards where it was until the shape is one the solver
         # would accept AND one the numbers still describe. t = 0 is the
@@ -218,7 +315,7 @@ class Drag:
         values, segment = None, None
         for _ in range(40):
             u = self.u0 + self.basis @ t
-            if _valid(u):
+            if _valid(u, scale):
                 values = self._values(u)
                 segment = self._readback(values, u)
                 if segment is not None:
