@@ -2,6 +2,8 @@
 
 A prototype for designing bow limb profiles as a chain of segments, constrained by user-defined dimensions.
 
+![Screenshot](screenshot.png)
+
 ## Usage
 
 ### Segments

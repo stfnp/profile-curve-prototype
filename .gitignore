@@ -48,6 +48,3 @@ nosetests.xml
 *.swp
 .DS_Store
 Thumbs.db
-
-# Screenshots written by `python editor.py --shot out.png`.
-/*.png
