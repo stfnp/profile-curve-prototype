@@ -50,14 +50,24 @@ PAD_ORDER = {
 }
 DEFAULT_LENGTH = 20.0        # for the very first segment, in model units
 
-# How the first half of a split is described. Length and the curvature at
-# each end: every one of these is a linear row in the solver's variables, so
-# the half gets an explicit solve with no search and no branch to choose --
-# which is what makes a split land on the geometry it was taken from.
-SPLIT_FORM = {"line": ("length",),
-              "arc": ("radius", "length"),
-              "spiral": ("radius_start", "radius_end", "length")}
+# A segment said in quantities that no rigid motion can change: its length,
+# and the curvature at each end. Every one of these is a linear row in the
+# solver's variables, so a segment described this way gets an explicit solve
+# with no search and no branch to choose -- it is a forward integration, and
+# there is nothing in it that can refuse.
+#
+# Two things want exactly that. A split, so that the half lands on the
+# geometry it was taken from; and a rigid drag, so that everything downstream
+# is carried along in the shape it already had.
+INTRINSIC_FORM = {"line": ("length",),
+                  "arc": ("radius", "length"),
+                  "spiral": ("radius_start", "radius_end", "length")}
 SPLIT_MARGIN = 0.05          # how far from either end a cut is kept
+
+# Re-measuring a dimension that did not really move must not rewrite it: a
+# continuous radius reads back as 0 give or take an ulp, and is_continuous
+# asks for exactly 0. Below this it is the same number as before.
+REMEASURE_TOL = 1e-9
 
 # What one press of an arrow key is worth, in the unit the value is written
 # in: model units for a length or a position, degrees for an angle.
@@ -152,6 +162,10 @@ class ProfileModel:
         self._redo = []
         self._live = None
         self._nudging = None   # (segment, slot) of a run of arrow-key nudges
+        self._frozen = None    # (i, [Segment]) downstream held through a drag
+        self._joins = set()    # (segment, slot) that were joins before it
+        self.rewrote = []      # (segment, quantity) re-measured by the last one
+        self.broke = []        # those of them that stopped being a join
 
     # ---- notification -----------------------------------------------------
 
@@ -272,7 +286,7 @@ class ProfileModel:
         if index >= len(self.solved):
             return "a segment has to be solved before it can be split"
         kind = self.segments[index].kind
-        if kind not in SPLIT_FORM:
+        if kind not in INTRINSIC_FORM:
             return f"a {kind} cannot be split"
 
         t = min(max(float(fraction), SPLIT_MARGIN), 1.0 - SPLIT_MARGIN)
@@ -290,7 +304,7 @@ class ProfileModel:
         first = Segment([
             Constraint(q, 0.0, index) if joined and q in CONTINUABLE
             else Constraint(q, measured[q])
-            for q in SPLIT_FORM[kind]])
+            for q in INTRINSIC_FORM[kind]])
 
         second = []
         for con in self.segments[index].constraints:
@@ -613,6 +627,100 @@ class ProfileModel:
         self._notify()
         return True
 
+    # ---- holding the downstream still ------------------------------------
+
+    def hold_downstream(self, i):
+        """Freeze every segment after i in the shape it has right now.
+
+        The ordinary drag asks the segments after the grabbed one to satisfy
+        their own dimensions from wherever segment i now leaves off, and
+        refuses the whole gesture when one of them cannot. This is the other
+        bargain: downstream keeps its SHAPE exactly, is carried along, and
+        the dimensions that say where it sits are re-read afterwards.
+
+        What survives being carried is length and curvature, which is what
+        INTRINSIC_FORM says. What does not is x, y, and an angle measured
+        across the grabbed segment -- those are re-measured, which changes
+        the number while leaving the quantity and the node it is measured
+        from exactly as the user wrote them.
+
+        Measured ONCE, here, off the shape the gesture started from. Taking
+        it again on every mouse move would let the downstream drift as the
+        re-measured numbers were fed back in.
+
+        Returns how many segments are being held.
+        """
+        after = range(i + 1, len(self.segments))
+        held = [self._rigid_form(j, self.solved) for j in after]
+        # which slots were joins BEFORE any of this: asking the candidate
+        # later would be asking a constraint this gesture has already
+        # rewritten, and from the second mouse move on it would say no
+        self._joins = {(j, slot)
+                       for j in after
+                       for slot, c in enumerate(self.segments[j].constraints)
+                       if is_continuous(c, j)}
+        self._frozen = (i, held) if held else None
+        self.rewrote, self.broke = [], []
+        return len(held)
+
+    def _rigid_form(self, j, solved):
+        """Segment j said in quantities a rigid motion cannot change."""
+        return Segment([
+            Constraint(q, measure(q, None, j, self.segments, self.start, solved))
+            for q in INTRINSIC_FORM[self.segments[j].kind]])
+
+    def _remeasured(self, con, j, solved):
+        """`con` with the number it would need to describe where j now is."""
+        if callable(con.value):
+            return con, False       # it works its own value out; leave it be
+        want = measure(con.quantity, con.reference, j, self.segments,
+                       self.start, solved)
+        if abs(want - float(con.value)) <= REMEASURE_TOL * max(1.0, abs(want)):
+            return con, False       # the same number: do not touch what was typed
+        return replace(con, value=float(want)), True
+
+    def _solve_after_rigid(self, candidate, i, segment, frozen):
+        """Solve from segment i + 1 on with the downstream shapes held.
+
+        Two passes. First the frozen spelling is integrated forward from
+        segment i's new end, which cannot fail: there is no inverse problem
+        left in it, and each segment's turn is what it always was, so the cap
+        it passed before it passes now. Then the dimensions the user actually
+        wrote are re-read off that geometry.
+        """
+        rigid = list(candidate[:i + 1]) + list(frozen)
+        compiled = compile_segments(self.start, rigid)
+        solved = list(self.solved[:i]) + [segment]
+        state = segment.end
+        for j in range(i + 1, len(rigid)):
+            try:
+                state_j = solve_segment(compiled[j], state, solved,
+                                        np.radians(MAX_TURN_DEG))
+            except SegmentError as e:        # not reachable by construction
+                return None, None, (j, str(e)), None
+            solved.append(state_j)
+            state = state_j.end
+
+        out, rewrote, broke = list(candidate[:i + 1]), [], []
+        for j in range(i + 1, len(candidate)):
+            cons = []
+            for slot, con in enumerate(candidate[j].constraints):
+                fresh, moved = self._remeasured(con, j, solved)
+                cons.append(fresh)
+                if moved:
+                    rewrote.append((j, con.quantity))
+                    # the one rewrite that changes what was MEANT and not
+                    # just the number: holding segment j at the curvature it
+                    # had, while the segment before it was reshaped, is what
+                    # pulls a G2 join apart. The curve still has no kink in
+                    # its tangent -- that is structural -- but its curvature
+                    # now steps at this node
+                    if ((j, slot) in self._joins
+                            and not is_continuous(fresh, j)):
+                        broke.append((j, con.quantity))
+            out.append(replace(candidate[j], constraints=cons))
+        return out, solved, rewrote, broke
+
     def begin_shape(self, i, fraction, aim="point"):
         """Take hold of segment i, a fraction of the way along it.
 
@@ -647,15 +755,25 @@ class ProfileModel:
         for slot, value in values.items():
             cons[slot] = replace(cons[slot], value=float(value))
         candidate = self._with_constraints(drag.i, cons)
-        # Nothing upstream of the dragged segment can have moved, and the
-        # segment itself has already been solved from these very numbers to
-        # check they mean what the drag meant. So only what comes after it is
-        # left to work out -- which matters, because a segment constrained by
-        # a position costs a search, and a drag runs this on every mouse move.
-        solved, error = self._solve_after(candidate, drag.i, segment)
-        if error is not None:
-            i, msg = error
-            return reached, missed, f"would break segment {i} -- {msg}"
+        if self._frozen is not None and self._frozen[0] == drag.i:
+            # the downstream is held in the shape it had when the gesture
+            # began, so this cannot be refused by anything after segment i
+            candidate, solved, rewrote, broke = self._solve_after_rigid(
+                candidate, drag.i, segment, self._frozen[1])
+            if solved is None:
+                i, msg = rewrote
+                return reached, missed, f"would break segment {i} -- {msg}"
+            self.rewrote, self.broke = rewrote, broke
+        else:
+            # Nothing upstream of the dragged segment can have moved, and the
+            # segment itself has already been solved from these very numbers to
+            # check they mean what the drag meant. So only what comes after it is
+            # left to work out -- which matters, because a segment constrained by
+            # a position costs a search, and a drag runs this on every mouse move.
+            solved, error = self._solve_after(candidate, drag.i, segment)
+            if error is not None:
+                i, msg = error
+                return reached, missed, f"would break segment {i} -- {msg}"
         self.segments, self.solved, self.error = candidate, solved, None
         self._notify()
         return reached, missed, None
@@ -678,6 +796,7 @@ class ProfileModel:
     def end_live(self, keep):
         """Finish the run: one undo entry if kept, otherwise put it all back."""
         before, self._live = self._live, None
+        self._frozen, self._joins = None, set()
         if before is None:
             return
         if keep and before[0] != self.segments:

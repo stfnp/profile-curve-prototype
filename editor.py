@@ -16,6 +16,9 @@ given ItemIgnoresTransformations.
     Home          fit the profile
     drag a node   move it; on a spiral the direction out of it is held
     drag a lever  turn the direction out of a node, leaving it where it is
+    Ctrl+drag     the same, but everything downstream is held in its shape
+                  and carried along; the dimensions that say where it SITS
+                  are re-measured, the ones that say what SHAPE it is are not
     arrows        nudge the selected dimension (Shift x10, Ctrl /10);
                   a radius steps by curvature, up for a larger radius
     Del           delete the selected dimension, or else the segment
@@ -413,6 +416,7 @@ class ProfileView(QGraphicsView):
         self._on_nudge = on_nudge           # (item, global_pos)
         self._dragging = False
         self._armed = None                # (grab, where) pressed, not yet moved
+        self.drag_mods = Qt.NoModifier    # what was held when a drag began
         self._band = None                 # the dashed line out to the cursor
         self.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
         self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
@@ -567,6 +571,7 @@ class ProfileView(QGraphicsView):
                 event.accept()
                 return
             self._armed = None
+            self.drag_mods = event.modifiers()
             if self._on_handle("press", grab, where):
                 self._dragging = True
                 self._on_handle("move", None, event.position())
@@ -875,17 +880,22 @@ class EditorWindow(QMainWindow):
     def handle_drag(self, phase, grab, view_pos):
         if phase == "press":
             kind, what, where = grab
+            # read once, here: the gesture is one bargain or the other for as
+            # long as it runs, and changing it halfway would mean the shape
+            # held was measured off a profile that has already moved
+            rigid = bool(self.view.drag_mods & Qt.ControlModifier)
             if kind == "add":
                 return False        # it arms so a click reaches it on release
             if kind == "node":
                 # the node is the END of the segment before it, and moving it
                 # is that segment reshaped to finish somewhere else
-                return self._shape_drag_start(what - 1, 1.0)
+                return self._shape_drag_start(what - 1, 1.0, rigid=rigid)
             if kind == "turn":
                 # the node stays; what moves is the way the curve leaves it
-                return self._shape_drag_start(what.segment, 1.0, aim="turn")
+                return self._shape_drag_start(what.segment, 1.0, aim="turn",
+                                              rigid=rigid)
             if kind == "shape":
-                return self._shape_drag_start(what, None, where)
+                return self._shape_drag_start(what, None, where, rigid=rigid)
             item = what
             local = self.view.item_local(item, view_pos)
             which = item.grab_at(local) if local is not None else None
@@ -926,7 +936,8 @@ class EditorWindow(QMainWindow):
         # and cannot move, so a grab there would be a drag that does nothing
         return min(1.0, max(GRAB_ENDS, near))
 
-    def _shape_drag_start(self, i, fraction, point=None, aim="point"):
+    def _shape_drag_start(self, i, fraction, point=None, aim="point",
+                          rigid=False):
         if i < 0:
             self.hint.setText("the profile starts here -- nothing before it "
                               "to reshape")
@@ -941,14 +952,24 @@ class EditorWindow(QMainWindow):
             return False
         self.table.selectRow(i)        # so its measurements are on show
         self.model.begin_live()
+        # measured off the shape the gesture starts from, before anything moves
+        held = self.model.hold_downstream(i) if rigid else 0
         self._live_refresh = True
         self._shape_drag = {"drag": drag, "i": i, "fraction": fraction,
                             "slots": set(drag.slots), "moved": False,
-                            "warn": None, "aim": aim}
+                            "warn": None, "aim": aim, "held": held}
         self.apply_filter()
         names = ", ".join(self.model.segments[i].constraints[k].quantity
                           for k in drag.slots)
-        if aim == "turn":
+        if rigid and not held:
+            self.hint.setText(f"nothing after segment {i} to hold -- "
+                              f"dragging changes {names}")
+        elif held:
+            self.hint.setText(
+                f"holding {held} segment{'' if held == 1 else 's'} after this "
+                f"one in shape -- {names} here, and whatever says where they "
+                f"sit is re-measured")
+        elif aim == "turn":
             self.hint.setText(f"turning the end of segment {i} -- the node "
                               f"stays put; {names} follow")
         elif drag.holds_turn:
@@ -1011,6 +1032,21 @@ class EditorWindow(QMainWindow):
                 f"{float(self.model.segments[i].constraints[k].value):.4g}"
                 for k in sorted(state["slots"]))
             self.hint.setText(names)
+        if state["held"] and state["warn"] is None and message is None:
+            self.hint.setText(self.hint.text() + self._held_note())
+
+    def _held_note(self):
+        """What the hold is costing, in dimensions, as the drag runs."""
+        rewrote, broke = self.model.rewrote, self.model.broke
+        if not rewrote:
+            return "  |  held, nothing re-measured yet"
+        shown = ", ".join(f"{q} on {j}" for j, q in rewrote[:3])
+        more = "" if len(rewrote) <= 3 else f" and {len(rewrote) - 3} more"
+        note = f"  |  re-measuring {shown}{more}"
+        if broke:
+            note += ("  |  curvature now steps at node "
+                     + ", ".join(str(j) for j, _ in broke))
+        return note
 
     def _shape_drag_end(self):
         state, self._shape_drag = self._shape_drag, None
@@ -1018,6 +1054,8 @@ class EditorWindow(QMainWindow):
         self._live_refresh = False
         if state is None:
             return
+        rewrote = list(self.model.rewrote) if state["held"] else []
+        broke = list(self.model.broke) if state["held"] else []
         self.model.end_live(keep=state["moved"])
         self.refresh()
         i = state["i"]
@@ -1028,6 +1066,19 @@ class EditorWindow(QMainWindow):
             f"{self.model.segments[i].constraints[k].quantity} = "
             f"{float(self.model.segments[i].constraints[k].value):.4g}"
             for k in sorted(state["slots"]))
+        if rewrote:
+            # say it plainly: these are numbers the user typed somewhere else,
+            # and the gesture has just written over them
+            names += ("  |  re-measured " + ", ".join(
+                f"{q} on segment {j}" for j, q in rewrote))
+            if broke:
+                # the one that is more than a number: name the nodes where the
+                # curve is no longer G2, because nothing else on screen says so
+                names += ("  |  no longer continuous at node "
+                          + ", ".join(str(j) for j, _ in broke))
+            names += "  (one undo takes it all back)"
+        elif state["held"]:
+            names += "  |  held, and nothing needed re-measuring"
         self.hint.setText(names)
 
     def show_menu(self, item, where, scene=None):
@@ -1757,12 +1808,21 @@ class EditorWindow(QMainWindow):
     def update_selection(self):
         """Restyle existing items -- cheap, and safe during a click."""
         sel = self.selected
-        warn = self._shape_drag["warn"] if self._shape_drag else None
+        drag = self._shape_drag
+        warn = drag["warn"] if drag else None
+        # everything a held drag is carrying along. Dashed and nothing else:
+        # it is still the profile, and still exactly the shape it was, so it
+        # keeps the curve's own colour -- what the dash says is that this
+        # part is being moved rather than reshaped
+        held = (range(drag["i"] + 1, drag["i"] + 1 + drag["held"])
+                if drag and drag["held"] else ())
         for i, item in enumerate(self.seg_items):
             pen = QPen(WARN if i == warn else SEGMENT)
             pen.setCosmetic(True)
             pen.setWidthF(4.5 if i == sel else 2.4)
             pen.setCapStyle(Qt.RoundCap)
+            if i in held:
+                pen.setDashPattern([6.0, 3.0])
             item.setPen(pen)
             item.setZValue(2 if i == sel else 1)
         for k, dot in enumerate(self.node_items):
