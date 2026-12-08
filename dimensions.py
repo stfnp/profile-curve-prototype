@@ -728,28 +728,21 @@ def annotation_items(model, px=1.0):
 # Angles
 # =============================================================================
 
+# A mark is furniture, not geometry, so its size is its own: these bound it
+# at both ends and nothing about the profile can push it past them.
 ANGLE_R_MIN = 30.0        # never a smaller measuring arc than this
-TAIL_PX = 15.0            # how far the drawn tangent runs on past the arc
+ANGLE_R_MAX = 80.0        # ... and never a larger one
+REF_STUB_PX = 34.0        # the bit of real tangent drawn at the node referred to
+TAIL_PX = 15.0            # how far each ray runs on past the arc
+ARC_STUB_PX = 13.0        # the bit of arc the outside heads stand on
+SQUARE_PX = 7.0           # the little right-angle mark at the leader's bends
 LABEL_GAP_PX = 13.0
-MIN_TURN_DEG = 0.6        # below this the two tangents are parallel
 
 
 def _node_theta(model, node):
     if node <= 0:
         return model.start.theta
     return model.solved[node - 1].end.theta
-
-
-def _tangent_intersection(a, theta_a, b, theta_b):
-    """Where the tangent line at a meets the tangent line at b, or None."""
-    dax, day = math.cos(theta_a), math.sin(theta_a)
-    dbx, dby = math.cos(theta_b), math.sin(theta_b)
-    det = dbx * day - dax * dby
-    if abs(det) < 1e-9:
-        return None
-    rx, ry = b[0] - a[0], b[1] - a[1]
-    s = (dbx * ry - rx * dby) / det
-    return (a[0] + s * dax, a[1] + s * day)
 
 
 def _heading(theta):
@@ -763,56 +756,79 @@ def _along(point, direction, distance):
 
 
 def angle_geometry(model, ref_node, at_node, px=1.0):
-    """What an angle mark between two nodes looks like, or None if it has no
-    shape: the tangents are parallel, so there is no vertex to centre on.
+    """What an angle mark between two nodes looks like.
 
-    Returns (anchor, meet, to_at, theta_ref, theta_at) -- the anchor in MODEL
-    units, the two points in item-local PIXELS relative to it.
+    Returns (anchor, to_at, theta_ref, theta_at) -- the anchor in MODEL units,
+    the constrained node in item-local PIXELS relative to it.
+
+    Never None. Every pair of nodes has one of these now, the parallel ones
+    included: there is no vertex to find, so there is nothing left to fail.
     """
     positions, _ = _node_positions(model)
     a, b = positions[ref_node], positions[at_node]
     theta_ref, theta_at = _node_theta(model, ref_node), _node_theta(model, at_node)
-    if abs(math.degrees(theta_at - theta_ref)) < MIN_TURN_DEG:
-        return None
-    meet = _tangent_intersection(a, theta_ref, b, theta_at)
-    if meet is None:
-        return None
     return (a,
-            QPointF((meet[0] - a[0]) / px, -(meet[1] - a[1]) / px),
             QPointF((b[0] - a[0]) / px, -(b[1] - a[1]) / px),
             theta_ref, theta_at)
 
 
 class AngleItem(AnnotationItem):
-    """The angle between the tangents at two nodes, marked at their vertex.
+    """The angle between the tangents at two nodes, marked at the constrained one.
 
-    Only one tangent is drawn: the one at the node being REFERRED to, running
-    forwards the way the profile is travelled. The node being constrained
-    needs none, because the arc ends on the node itself.
+    The arc is centred ON that node and swept between two rays out of it: the
+    direction the profile leaves the node REFERRED to, carried over unchanged,
+    and the direction it leaves this one. Carrying a direction across the page
+    does not change it, so the angle the arc sweeps IS the constrained angle,
+    exactly -- corresponding angles, not a stand-in for them.
 
-    The arc is centred where the two tangent lines cross. That centre is what
-    makes the mark work: a circle about a point lying ON a line meets that
-    line square, so one centred at the crossing is perpendicular to BOTH
-    tangents with no further construction, and the angle it sweeps IS the
-    constrained angle rather than a stand-in for it. It is the vertex-centred
-    arc a drawing uses for an angle, with the vertex found by extending the
-    tangents instead of being a corner of the geometry.
+    This is deliberately not the vertex-centred arc a drawing uses between two
+    straight edges. These tangents belong to a smooth curve, and where they
+    cross is an artefact of extending them: that crossing runs off towards
+    infinity as the turn approaches half a turn from either side, taking the
+    mark with it -- 57 times the size of the whole drawing at 179 degrees --
+    and at exactly half a turn there is no crossing at all and nothing could
+    be drawn. Centring on the node instead gives the mark a size of its own,
+    between ANGLE_R_MIN and ANGLE_R_MAX, so that no angle anywhere in the
+    range can make it large or make it vanish.
 
-    Its radius is simply how far the constrained node lies from the vertex, so
-    the arc passes through that node -- unless the referred-to node sits even
-    further ahead of the vertex, which an inflection between the two can do.
-    The radius has to clear THAT node then, or its tangent would run backwards
-    to meet the arc, and a witness line carries the arc the rest of the way in.
+    The radius reaches for the node referred to while that is near enough to
+    be worth pointing at, and clamps when it is not. A stub of the real
+    tangent stays at that node, parallel to the ray the arc starts from and so
+    readable as the same direction; a dashed leader joins the two when they
+    are too far apart for that to be obvious. Both are what you take hold of
+    to measure the angle from somewhere else.
 
-    The arrow runs from the tangent round to the node, so it turns the way the
-    angle does: anticlockwise for a positive one.
+    That leader is cranked into a Z rather than run straight. A straight one
+    crosses the drawing at an angle of its own, which means nothing -- it is
+    only where the two nodes happen to lie -- and on a mark whose whole
+    subject is an angle, a line at a meaningless one is worse than no line.
+    Cranked, every part of it is either the reference direction or square to
+    it, so there is no third direction in the mark to be read. The two runs
+    along that direction are drawn solid, the way an extension line is: they
+    carry a direction that means something. Only the step between them is
+    dashed, because it carries none -- it is the gap, not a measurement -- and
+    a square at each bend says the two are at right angles on purpose.
+
+    Both rays are drawn, as a drawing draws the two extension lines an angle
+    is measured between. The second one runs along the profile where it leaves
+    the node and then parts from it, which is the tangent being measured and
+    is worth seeing; without it the arc would end against nothing.
+
+    The arrow runs from the datum ray round to the tangent, so it turns the
+    way the angle does: anticlockwise for a positive one. A narrow angle has
+    no room on the arc for a head at all -- at 80 px the gap at 2 degrees is
+    under 3 px -- so there the arc runs on past both rays and two heads stand
+    outside pointing in at what they enclose, which is what a drawing does
+    with a gap too narrow to dimension from the inside. The sign is in the
+    label either way. The test is the length of the ARC, not the angle, so a
+    turn of nearly a whole circle -- rays close together, but a long way round
+    between them -- keeps its single head.
     """
 
     category = "angle"
 
-    def __init__(self, meet, to_at, theta_ref, theta_at, segment, slot, value):
+    def __init__(self, to_at, theta_ref, theta_at, segment, slot, value):
         super().__init__(segment, slot, editable=value is not None)
-        self.meet = meet          # where the tangent lines cross, local PIXELS
         self.to_at = to_at        # the constrained node, local PIXELS
         self.theta_ref = theta_ref
         self.theta_at = theta_at
@@ -826,20 +842,106 @@ class AngleItem(AnnotationItem):
     def label(self):
         return f"{self.turn:.4g}°"
 
-    def _parts(self):
-        """(arc radius, how far the constrained node is from the vertex).
+    def _apart(self):
+        """How far the two nodes are from each other, in pixels."""
+        return math.hypot(self.to_at.x(), self.to_at.y())
 
-        Both are measured from the vertex along a tangent. The radius wants to
-        be the second of them, so that the arc lands on the node; it is more
-        only when the other node sits further ahead still and would otherwise
-        be left behind the arc.
+    def radius(self):
+        """How big the arc is.
+
+        It reaches for the node referred to, so that where the two are close
+        the arc itself does the pointing -- but only within the range a mark
+        is allowed to be, which is what keeps it off the rest of the drawing.
         """
-        da, db = _heading(self.theta_ref), _heading(self.theta_at)
-        lead = -self.meet.x() * da.x() - self.meet.y() * da.y()
-        ahead = QPointF(self.to_at.x() - self.meet.x(),
-                        self.to_at.y() - self.meet.y())
-        reach = ahead.x() * db.x() + ahead.y() * db.y()
-        return max(ANGLE_R_MIN, lead, reach), reach
+        return min(ANGLE_R_MAX, max(ANGLE_R_MIN, self._apart()))
+
+    def _leads(self):
+        """Whether the arc fell short of the node referred to, so that the two
+        rays need joining up to be read as the same direction."""
+        return self._apart() > ANGLE_R_MAX
+
+    def _crowded(self):
+        """Whether the arc is too short to carry a head between the rays.
+
+        Measured along the ARC and not on the angle, which is what makes a
+        turn of nearly a whole circle come out right: its rays are close
+        together, but the way round between them is long and has all the room
+        a head needs.
+        """
+        return self.radius() * abs(math.radians(self.turn)) < 2 * HEAD_PX + 6.0
+
+    def _arc_span(self):
+        """(start, sweep) for the arc, in degrees, Qt's way round.
+
+        Crowded, it runs on past both rays by the stub the outside heads
+        stand on; otherwise it is exactly the angle.
+        """
+        start, sweep = math.degrees(self.theta_ref), self.turn
+        if self._crowded():
+            over = math.degrees(ARC_STUB_PX / self.radius())
+            over = over if sweep >= 0 else -over
+            start, sweep = start - over, sweep + 2 * over
+        return start, sweep
+
+    def _leader_legs(self):
+        """The leader taken apart: the reference direction, the direction
+        square to it, and how far along each the constrained node lies."""
+        d = _heading(self.theta_ref)
+        across = QPointF(-d.y(), d.x())
+        v = self.to_at
+        return (d, across,
+                v.x() * d.x() + v.y() * d.y(),
+                v.x() * across.x() + v.y() * across.y())
+
+    def _leader_points(self):
+        """The leader's four points: node referred to, bend, bend, this node."""
+        d, across, along, side = self._leader_legs()
+        first = _along(QPointF(0.0, 0.0), d, along / 2.0)
+        return (QPointF(0.0, 0.0), first, _along(first, across, side),
+                self.to_at)
+
+    def _leader_squares(self):
+        """A little square at each bend, drawn inside the turn.
+
+        Nothing where the Z has flattened and there is no bend, and nothing
+        where a leg is too short to hold the mark without swallowing it: a
+        square as long as the line it sits on reads as a blot.
+        """
+        d, across, along, side = self._leader_legs()
+        if abs(along) < 1e-9 or abs(side) < 1e-9:
+            return []
+        reach = min(SQUARE_PX, abs(along) / 4.0, abs(side) / 3.0)
+        if reach < 2.0:
+            return []
+        _, first, second, _ = self._leader_points()
+        back = _along(QPointF(0.0, 0.0), d, -math.copysign(1.0, along))
+        out = _along(QPointF(0.0, 0.0), across, math.copysign(1.0, side))
+        flip = QPointF(-out.x(), -out.y()), QPointF(-back.x(), -back.y())
+        return [_square(corner, u, v, reach)
+                for corner, (u, v) in ((first, (back, out)),
+                                       (second, flip))]
+
+    def _leader_path(self):
+        """The dashed run from the node referred to over to this segment's
+        own node: along the datum, square across, along the datum again.
+
+        The step is put halfway, so the two runs along the datum are the same
+        length whichever way round the nodes lie, and the crank lands in the
+        open ground between the nodes where it can be seen. Where the nodes
+        happen to line up the Z flattens to one of its own legs, which is
+        right: there is nothing across to show.
+        """
+        start, first, second, end = self._leader_points()
+        path = QPainterPath(start)
+        path.lineTo(first)
+        path.lineTo(second)
+        path.lineTo(end)
+        return path
+
+    def _on_arc(self, degrees):
+        """The point at that angle on the arc, in local pixels."""
+        return _along(self.to_at, _heading(math.radians(degrees)),
+                      self.radius())
 
     def _font(self):
         font = QFont()
@@ -848,33 +950,40 @@ class AngleItem(AnnotationItem):
         return font
 
     def label_rect(self):
-        radius, _ = self._parts()
+        radius = self.radius()
         bisector = _heading(0.5 * (self.theta_ref + self.theta_at))
         metrics = QFontMetricsF(self._font())
         w, h = metrics.horizontalAdvance(self.label), metrics.height()
         # clear the arc by the label's own half-extent along the bisector, so
         # the gap looks the same whichever way that happens to point
         half = abs(bisector.x()) * w / 2 + abs(bisector.y()) * h / 2
-        point = _along(self.meet, bisector, radius + LABEL_GAP_PX + half)
+        point = _along(self.to_at, bisector, radius + LABEL_GAP_PX + half)
+        if self._crowded():
+            # the bisector runs between two rays a hair apart, so out along it
+            # is straight through both of them. Stand the text off to the side
+            # instead, clear of the head standing there -- which is what a
+            # drawing does when the gap is too narrow to letter inside
+            away = QPointF(-bisector.y(), bisector.x())
+            point = _along(point, away,
+                           ARC_STUB_PX + HEAD_PX
+                           + abs(away.x()) * w / 2 + abs(away.y()) * h / 2)
         return QRectF(point.x() - w / 2, point.y() - h / 2, w, h)
 
     noun = "angle"
 
     def drop_targets(self, model, px=1.0):
-        """Every earlier node -- except one whose tangent is parallel to the
-        constrained one, which has no vertex and so nothing to draw. Dropping
-        there would leave a constraint you could not see."""
-        at = self.segment + 1
-        return [n for n in range(self.segment + 1)
-                if angle_geometry(model, n, at, px) is not None]
+        """Every earlier node. One whose tangent is parallel to the constrained
+        one used to be refused, because a vertex-centred arc had no vertex to
+        sit on; this mark has one wherever it is dropped."""
+        return list(range(self.segment + 1))
 
     def retarget_to(self, model, node, px=1.0):
         shape = angle_geometry(model, node, self.segment + 1, px)
         if shape is None:
             return False
-        anchor, meet, to_at, theta_ref, theta_at = shape
+        anchor, to_at, theta_ref, theta_at = shape
         self.prepareGeometryChange()
-        self.meet, self.to_at = meet, to_at
+        self.to_at = to_at
         self.theta_ref, self.theta_at = theta_ref, theta_at
         self.turn = math.degrees(theta_at - theta_ref)
         self.setPos(*anchor)      # the mark hangs off the node it measures from
@@ -882,9 +991,24 @@ class AngleItem(AnnotationItem):
         return True
 
     def tangent_path(self):
-        """The drawn tangent, which is also what you grab to re-reference."""
+        """What belongs to the node referred to, and so what you grab to
+        re-reference: the stub of its tangent, the leader's run straight on
+        out of it, and the step across. All of it starts on that node, which
+        is where the gesture begins.
+
+        Not the leader's last run. That one arrives at the constrained node
+        along the datum -- the same line the datum ray there is drawn on --
+        so taking hold of it would feel like taking hold of THAT node's
+        tangent, and this gesture moves the other end. The drag stops at the
+        step across, which is as far as the reference end reaches.
+        """
         path = QPainterPath(QPointF(0.0, 0.0))
         path.lineTo(self._ends()[0])
+        if self._leads():
+            there, bend, turn, _ = self._leader_points()
+            path.moveTo(there)
+            path.lineTo(bend)
+            path.lineTo(turn)
         return path
 
     def grab_at(self, local):
@@ -900,7 +1024,14 @@ class AngleItem(AnnotationItem):
         return None
 
     def grab_reach(self):
-        return _path_length(self.tangent_path())
+        """Everything grabbable, not just the first subpath: a mark whose
+        leader crosses the drawing should still give way to a shorter one.
+        The run into the constrained node is left out, the same as it is left
+        out of the grab itself."""
+        if not self._leads():
+            return REF_STUB_PX
+        _, _, along, side = self._leader_legs()
+        return REF_STUB_PX + abs(along) / 2.0 + abs(side)
 
     def hoverMoveEvent(self, event):
         if self.grab_at(event.pos()):
@@ -912,30 +1043,38 @@ class AngleItem(AnnotationItem):
         super().hoverMoveEvent(event)
 
     def _arc_box(self):
-        radius, _ = self._parts()
-        return QRectF(self.meet.x() - radius, self.meet.y() - radius,
+        radius = self.radius()
+        return QRectF(self.to_at.x() - radius, self.to_at.y() - radius,
                       2 * radius, 2 * radius)
 
     def _arc_path(self):
-        """The arc, running the way the arrow does: tangent first, node last."""
+        """The arc, running the way the arrow does: datum first, tangent last."""
         box = self._arc_box()
+        start, sweep = self._arc_span()
         path = QPainterPath()
-        path.arcMoveTo(box, math.degrees(self.theta_ref))
-        path.arcTo(box, math.degrees(self.theta_ref), self.turn)
+        path.arcMoveTo(box, start)
+        path.arcTo(box, start, sweep)
         return path
 
     def boundingRect(self):
-        tangent_end, arc_end = self._ends()
-        box = QRectF(QPointF(0.0, 0.0), tangent_end).normalized()
-        box = box.united(QRectF(self.to_at, arc_end).normalized())
+        stub_end, datum_end, tangent_end = self._ends()
+        box = QRectF(QPointF(0.0, 0.0), stub_end).normalized()
+        box = box.united(QRectF(self.to_at, datum_end).normalized())
+        box = box.united(QRectF(self.to_at, tangent_end).normalized())
         box = box.united(self._arc_path().boundingRect())
+        if self._leads():
+            # the crank can step outside the box the two nodes span, so take
+            # the path's own extent rather than theirs
+            box = box.united(self._leader_path().boundingRect())
         return box.united(self.label_rect()).adjusted(-12, -12, 12, 12)
 
     def _ends(self):
-        """Where the drawn tangent stops, and where the arc ends by the node."""
-        radius, _ = self._parts()
-        return (_along(self.meet, _heading(self.theta_ref), radius + TAIL_PX),
-                _along(self.meet, _heading(self.theta_at), radius))
+        """Where the stub at the node referred to stops, and where each of the
+        two rays out of the constrained node stops."""
+        over = self.radius() + TAIL_PX
+        return (_along(QPointF(0.0, 0.0), _heading(self.theta_ref), REF_STUB_PX),
+                _along(self.to_at, _heading(self.theta_ref), over),
+                _along(self.to_at, _heading(self.theta_at), over))
 
     def shape(self):
         path = QPainterPath()
@@ -950,30 +1089,58 @@ class AngleItem(AnnotationItem):
     def paint(self, painter, option, widget=None):
         self.draw_picked(painter)
         color = self.color
-        radius, reach = self._parts()
-        tangent_end, tip = self._ends()
+        stub_end, datum_end, tangent_end = self._ends()
+        start, sweep = self._arc_span()
 
         pen = QPen(color)
         pen.setWidthF(1.1)
         painter.setPen(pen)
         painter.setBrush(Qt.NoBrush)
-        # the tangent leaves the node referred to going FORWARDS, the way the
-        # profile is travelled, crosses the vertex and stops past the arc
-        painter.drawLine(QPointF(0.0, 0.0), tangent_end)
-        if radius - reach > 1.0:        # the arc could not reach the node
-            painter.drawLine(self.to_at, tip)
-        painter.drawArc(self._arc_box(),
-                        int(round(math.degrees(self.theta_ref) * 16)),
-                        int(round(self.turn * 16)))
+        # the direction the profile leaves the node referred to, drawn there,
+        # going FORWARDS the way the profile is travelled
+        painter.drawLine(QPointF(0.0, 0.0), stub_end)
+        # the two the angle is between, out of the constrained node: the datum
+        # carried over, and the tangent the profile actually leaves by
+        painter.drawLine(self.to_at, datum_end)
+        painter.drawLine(self.to_at, tangent_end)
+        if self._leads():
+            # too far apart to read the two rays as one direction: join them.
+            # The runs along the datum are solid, the way an extension line
+            # is; only the step across is dashed, since it is the gap being
+            # crossed and not a direction anything is measured from
+            there, bend, turn, here = self._leader_points()
+            thin = QPen(color)
+            thin.setWidthF(0.8)
+            painter.setPen(thin)
+            painter.drawLine(there, bend)
+            painter.drawLine(turn, here)
+            for mark in self._leader_squares():
+                painter.drawPolyline(mark)
+            step = QPen(thin)
+            step.setDashPattern([4.0, 4.0])
+            painter.setPen(step)
+            painter.drawLine(bend, turn)
+            painter.setPen(pen)
+        painter.drawArc(self._arc_box(), int(round(start * 16)),
+                        int(round(sweep * 16)))
 
-        # the head lands on the node, pointing the way the arc is travelling
-        # there -- square across the curve, since the arc meets it square
-        side = 1.0 if self.turn >= 0 else -1.0
-        run = _heading(self.theta_at + side * math.pi / 2)
         painter.setPen(Qt.NoPen)
         painter.setBrush(QBrush(color))
-        _arrow_head(painter, tip,
-                    QPointF(tip.x() - run.x(), tip.y() - run.y()))
+        if self._crowded():
+            # nothing to measure between the rays, so the heads stand on the
+            # arc outside them, tips on the rays, pointing in
+            _arrow_head(painter, self._on_arc(math.degrees(self.theta_ref)),
+                        self._on_arc(start))
+            _arrow_head(painter, self._on_arc(math.degrees(self.theta_at)),
+                        self._on_arc(start + sweep))
+        else:
+            # one head, on the tangent, pointing the way the arc travels: it
+            # is what says which way round the angle goes
+            tip = self._on_arc(math.degrees(self.theta_at))
+            side = 1.0 if self.turn >= 0 else -1.0
+            run = _heading(self.theta_at + side * math.pi / 2)
+            _arrow_head(painter, tip,
+                        QPointF(tip.x() - run.x(), tip.y() - run.y()))
 
         painter.setFont(self._font())
         painter.setPen(QPen(color))
@@ -982,7 +1149,7 @@ class AngleItem(AnnotationItem):
 
 
 def angle_items(model, px=1.0):
-    """One vertex-centred arc per angle constraint."""
+    """One node-centred arc per angle constraint."""
     try:
         plans = plan(model.start, model.segments)
     except Exception:
@@ -997,10 +1164,10 @@ def angle_items(model, px=1.0):
             shape = angle_geometry(model, low.ref_node, low.at_node, px)
             if shape is None:
                 continue
-            anchor, meet, to_at, theta_ref, theta_at = shape
+            anchor, to_at, theta_ref, theta_at = shape
             constraint = model.segments[i].constraints[slot]
             stored = None if callable(constraint.value) else float(constraint.value)
-            item = AngleItem(meet, to_at, theta_ref, theta_at, i, slot, stored)
+            item = AngleItem(to_at, theta_ref, theta_at, i, slot, stored)
             item.setPos(*anchor)
             # kept so a drag of the tangent knows where it started
             item.ref_node = low.ref_node
@@ -1044,6 +1211,20 @@ def _arrow_head(painter, tip, towards):
         QPointF(tip.x() - ux * HEAD_PX - nx * wing,
                 tip.y() - uy * HEAD_PX - ny * wing),
     ]))
+
+
+def _square(corner, u, v, reach):
+    """The open corner of a little square at a right-angled bend.
+
+    u and v are unit vectors along the two legs leaving the corner, so the
+    mark is drawn inside the turn whichever way the bend goes. Three points,
+    not four: the fourth is the corner itself, and drawing over it would
+    thicken the very line the mark is about.
+    """
+    a = _along(corner, u, reach)
+    b = _along(corner, v, reach)
+    return QPolygonF([a, QPointF(a.x() + b.x() - corner.x(),
+                                 a.y() + b.y() - corner.y()), b])
 
 
 def _runs(lo, hi, cut_from, cut_to):
