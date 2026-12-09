@@ -47,7 +47,7 @@ from PySide6.QtWidgets import (QApplication, QGraphicsEllipseItem, QGraphicsItem
 
 import crashlog
 from constraints import (CONTINUABLE, KIND_OF_COUNT, RADIUS_QUANTITIES,
-                         Constraint, Segment, is_continuous)
+                         Constraint, Segment, as_text, is_continuous)
 from dimensions import (AngleItem, AnnotationItem, ContinuityItem,
                         PositionItem, RadiusItem, annotation_items,
                         span_geometry)
@@ -142,7 +142,7 @@ class InlineEdit(QLineEdit):
             scale *= 10.0
         if QApplication.keyboardModifiers() & Qt.ControlModifier:
             scale /= 10.0
-        self.setText(f"{stepped(self._quantity, value, steps, scale):g}")
+        self.setText(as_text(stepped(self._quantity, value, steps, scale)))
         self.selectAll()
         return True
 
@@ -1022,14 +1022,14 @@ class EditorWindow(QMainWindow):
         elif turning:
             names = ", ".join(
                 f"{self.model.segments[i].constraints[k].quantity} "
-                f"{float(self.model.segments[i].constraints[k].value):.4g}"
+                f"{as_text(self.model.segments[i].constraints[k].value)}"
                 for k in sorted(state["slots"]))
             self.hint.setText(f"leaving at {math.degrees(end.theta):.2f} deg "
                               f"-- {names}")
         else:
             names = ", ".join(
                 f"{self.model.segments[i].constraints[k].quantity} "
-                f"{float(self.model.segments[i].constraints[k].value):.4g}"
+                f"{as_text(self.model.segments[i].constraints[k].value)}"
                 for k in sorted(state["slots"]))
             self.hint.setText(names)
         if state["held"] and state["warn"] is None and message is None:
@@ -1064,7 +1064,7 @@ class EditorWindow(QMainWindow):
             return
         names = ", ".join(
             f"{self.model.segments[i].constraints[k].quantity} = "
-            f"{float(self.model.segments[i].constraints[k].value):.4g}"
+            f"{as_text(self.model.segments[i].constraints[k].value)}"
             for k in sorted(state["slots"]))
         if rewrote:
             # say it plainly: these are numbers the user typed somewhere else,
@@ -1282,7 +1282,7 @@ class EditorWindow(QMainWindow):
             self.hint.setText("off the profile -- release to leave it as it was")
         else:
             span = item.span[1] - here
-            self.hint.setText(f"length would be {span:.4g}")
+            self.hint.setText(f"length would be {as_text(span)}")
 
     def _ref_drag_end(self):
         drag, self._ref_drag = self._ref_drag, None
@@ -1479,7 +1479,7 @@ class EditorWindow(QMainWindow):
             return True
         con = self.model.segments[i].constraints[slot]
         unit = " deg" if quantity == "angle" else ""
-        self.hint.setText(f"{quantity} = {float(con.value):.4g}{unit}")
+        self.hint.setText(f"{quantity} = {as_text(con.value)}{unit}")
         return True
 
     def _set_quantity(self, i, slot, quantity):
@@ -1493,7 +1493,7 @@ class EditorWindow(QMainWindow):
         con = self.model.segments[i].constraints[slot]
         reads = ("continuous" if is_continuous(con, i)
                  else "f(...)" if callable(con.value)
-                 else f"{float(con.value):.4g}")
+                 else as_text(con.value))
         self.hint.setText(f"{was} is now {quantity} = {reads}")
 
     def _set_radius_mode(self, i, slot, continuous):
@@ -1507,7 +1507,7 @@ class EditorWindow(QMainWindow):
             self.hint.setText("radius now continuous with the previous "
                               "segment -- the shape moved to match")
         else:
-            self.hint.setText(f"radius fixed at {float(con.value):g}")
+            self.hint.setText(f"radius fixed at {as_text(con.value)}")
 
     def _delete_constraint(self, i, slot):
         quantity = self.model.segments[i].constraints[slot].quantity
@@ -1555,7 +1555,7 @@ class EditorWindow(QMainWindow):
         edit = InlineEdit(self.view.viewport(),
                           lambda: self._commit_dimension(index, slot),
                           self._close_editor, quantity)
-        edit.setText(f"{item.value:g}")
+        edit.setText(as_text(item.value))
         edit.setAlignment(Qt.AlignCenter)
         # on the window before it is placed: _place_editor works on the open
         # box, and this IS the open box from here on
@@ -1625,7 +1625,7 @@ class EditorWindow(QMainWindow):
             return
         quantity = self.model.segments[index].constraints[slot].quantity
         message = self.model.set_value(index, slot, value)
-        self.hint.setText(message or f"{quantity} set to {value:g}")
+        self.hint.setText(message or f"{quantity} set to {as_text(value)}")
 
     def _picked(self, item):
         """A click on the canvas: the "+", a measurement, a segment, or air."""

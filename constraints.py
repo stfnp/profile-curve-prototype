@@ -94,6 +94,29 @@ def to_curvature(radius):
     return 0.0 if abs(radius) * R_MAX <= 1.0 else 1.0 / radius
 
 
+# How fine a number the editor keeps. The panel's spin boxes hold this many
+# decimals, so it is the finest thing a user can type -- and therefore the
+# finest thing worth showing anywhere. Below it is arithmetic residue, not a
+# number anyone meant.
+DECIMALS = 4
+
+
+def as_text(value):
+    """A value as text, the one way, for the panel and the canvas both.
+
+    Rounding BEFORE formatting is the whole point. A dimension measured off
+    a shape that already runs straight up comes out at 1.2e-15 rather than
+    0, because that is what the cosine of a right angle is in binary. A
+    plain format prints that in full, so the canvas read 1.225e-15 where the
+    panel -- whose spin box rounds first -- read 0: the same number with two
+    answers, and the absurd one on the drawing. Round first and they agree.
+
+    Adding zero folds -0.0 back to 0.0, so a tiny negative reads as "0" and
+    not as "-0".
+    """
+    return f"{round(float(value), DECIMALS) + 0.0:.12g}"
+
+
 QUANTITIES = {
     "length":        ("length",      _OWN),
     "angle":         ("angle",       0),

@@ -44,8 +44,8 @@ from PySide6.QtGui import (QBrush, QColor, QFont, QFontMetricsF,
                            QPolygonF)
 from PySide6.QtWidgets import QGraphicsItem
 
-from constraints import (CONTINUABLE, RADIUS_QUANTITIES, is_continuous, plan,
-                         to_radius)
+from constraints import (CONTINUABLE, RADIUS_QUANTITIES, as_text,
+                         is_continuous, plan, to_radius)
 from profile import evaluate
 
 INSET_PX = 26.0           # how far INTO its own segment an end dimension sits
@@ -170,7 +170,7 @@ class LengthItem(AnnotationItem):
     def label(self):
         # no prefix: a length is drawn along the curve and a radius points
         # at it, so the shape of the mark already says which is which
-        return f"{abs(self.value):.4g}" if self.value is not None else "f(...)"
+        return as_text(abs(self.value)) if self.value is not None else "f(...)"
 
     def _font(self):
         font = QFont()
@@ -408,7 +408,7 @@ class RadiusItem(AnnotationItem):
     def label(self):
         # the arrow already says which side the centre is on, so the number is
         # unsigned, as on a drawing
-        return f"R{abs(self.radius):.4g}"
+        return f"R{as_text(abs(self.radius))}"
 
     @property
     def noun(self):
@@ -840,7 +840,7 @@ class AngleItem(AnnotationItem):
 
     @property
     def label(self):
-        return f"{self.turn:.4g}°"
+        return f"{as_text(self.turn)}°"
 
     def _apart(self):
         """How far the two nodes are from each other, in pixels."""
@@ -1274,7 +1274,7 @@ class PositionItem(AnnotationItem):
     def label(self):
         # no axis letter: the dimension line is horizontal or vertical, which
         # says which one it is more plainly than a prefix would
-        return f"{self.shown:.4g}"
+        return as_text(self.shown)
 
     # ---- geometry, shared by painting and hit testing ---------------------
 

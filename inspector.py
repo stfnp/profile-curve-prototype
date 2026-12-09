@@ -20,8 +20,8 @@ from PySide6.QtWidgets import (QApplication, QComboBox, QDoubleSpinBox,
                                QGridLayout, QLabel, QLineEdit, QPushButton,
                                QSizePolicy, QWidget)
 
-from constraints import (CONTINUABLE, KIND_OF_COUNT, QUANTITIES,
-                         RADIUS_QUANTITIES, is_continuous, measure)
+from constraints import (CONTINUABLE, DECIMALS, KIND_OF_COUNT, QUANTITIES,
+                         RADIUS_QUANTITIES, as_text, is_continuous, measure)
 from model import NUDGE_STEP
 
 
@@ -43,7 +43,7 @@ class ValueBox(QDoubleSpinBox):
     def __init__(self, on_step, on_typed, step):
         super().__init__()
         self.setRange(-1e9, 1e9)
-        self.setDecimals(4)
+        self.setDecimals(DECIMALS)
         self.setSingleStep(step)
         self.setKeyboardTracking(False)     # commit on Enter, not per digit
         self.setAlignment(Qt.AlignRight)
@@ -51,8 +51,9 @@ class ValueBox(QDoubleSpinBox):
         self.editingFinished.connect(lambda: on_typed(self.value()))
 
     def textFromValue(self, value):
-        # the %g of the old line edit: no trailing zeros on a round number
-        return f"{value:g}"
+        # the one formatter, shared with the canvas so a value cannot read
+        # one way in the panel and another on the drawing
+        return as_text(value)
 
     def stepBy(self, steps):
         scale = 1.0
@@ -280,7 +281,7 @@ class SegmentInspector(QWidget):
                 # the field still says what the geometry is, but greyed out.
                 inherited = measure(con.quantity, 0, i, self.model.segments,
                                     self.model.start, self.model.solved)
-                value.setText(f"{inherited:.4g}")
+                value.setText(as_text(inherited))
                 value.setAlignment(Qt.AlignRight)
                 value.setEnabled(False)
                 value.setToolTip("continuous with the previous segment")
