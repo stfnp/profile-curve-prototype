@@ -212,6 +212,35 @@ def _ref_length(st, c, history):
     if history:
         cand.append(float(np.mean([h.L for h in history])))
     cand = [v for v in cand if np.isfinite(v) and v > 1e-12]
+    if not cand:
+        # Nothing positional to take a scale from. That happens when the one
+        # position given is ZERO -- which is exactly what an arc measures
+        # when its chord stands square to the axis being asked about, so it
+        # is reached by the ordinary act of adding an x dimension to an arc.
+        # A curvature still carries a length, the radius it implies, and
+        # using it beats falling back to 1.0: with that fallback the search
+        # sweeps lengths up to 40 while the curve it is looking for is 150
+        # long, finds only the degenerate root at no length at all, and
+        # refuses a shape that was sitting right there.
+        turn = None
+        if "angle" in c:
+            turn = np.radians(c["angle"]) - st.theta
+        elif "turn" in c:
+            turn = np.radians(c["turn"])
+        for kk, kr in (("kappa", "radius"), ("kappa_start", "radius_start"),
+                       ("kappa_mid", "radius_mid")):
+            k = _curvature(c, kk, kr)
+            if k is None or not np.isfinite(k) or abs(k) <= 1e-12:
+                continue
+            # radius TIMES turn, where there is a turn: that is the arc
+            # length itself, which is the scale wanted. The radius alone
+            # would be wildly too big for a 4000-radius arc bending a
+            # thousandth of a degree, and put the curve under the floor
+            # instead of over the ceiling.
+            if turn is not None and abs(turn) > 1e-9:
+                cand.append(abs(turn) / abs(k))
+            else:
+                cand.append(1.0 / abs(k))
     return max(cand) if cand else 1.0
 
 
@@ -307,7 +336,14 @@ def _solve(seg, st, lin, pos, ref, max_turn_rad):
         return bool(np.all(u >= box_lo - 1e-12) and np.all(u <= box_hi + 1e-12))
 
     def valid(u):
-        if not (u[0] > 0 and np.all(np.isfinite(u))):
+        # L_MIN, not merely positive: a length of 1e-15 is positive and
+        # still not a curve. That gap is how a segment told x = 0 -- which
+        # is what an arc whose chord stands square to the x axis measures --
+        # came back as a collapsed thing of no length carrying a curvature
+        # of 1e10, instead of the arc that was sitting there all along.
+        # Only the floor: the rest of the box is the scan's range to sweep,
+        # not a verdict on whether a curve someone already has is real.
+        if not (u[0] >= L_MIN and np.all(np.isfinite(u))):
             return False
         L, k0, k1 = _unpack(u, ref)
         return max_turn(k0, k1, L) <= max_turn_rad * (1 + 1e-9)
@@ -373,6 +409,14 @@ def _solve(seg, st, lin, pos, ref, max_turn_rad):
         roots = [float(ts[i]) for i in exact]
         roots += [brentq(f, ts[i], ts[i + 1], xtol=1e-14, rtol=1e-14)
                   for i in cross]
+        # A crossing bracketed by two valid samples can still land outside
+        # the box. When the target is zero -- an arc that ends directly
+        # above where it started measures x = 0 -- a curve of no length
+        # meets it, so there is a root at L = 0 with the curvature running
+        # off to infinity, and brentq finds it. The 2D search has always
+        # put its roots through valid(); this one did not, and returned
+        # lengths like -2.7e-10 in its place.
+        roots = [t for t in roots if valid(at(t))]
         if not roots:
             # A target the curve only touches has no sign change to find: the
             # straight configuration of a segment told its own x is exactly
@@ -391,7 +435,8 @@ def _solve(seg, st, lin, pos, ref, max_turn_rad):
                     t = float(best.x)
                 else:
                     t = float(ts[j])
-                if abs(f(t)) <= TOUCH_TOL * max(1.0, abs(target)):
+                if abs(f(t)) <= TOUCH_TOL * max(1.0, abs(target)) \
+                        and valid(at(t)):
                     roots = [t]
         if not roots:
             raise SegmentError(_unreachable(which, target, vals, lin))
