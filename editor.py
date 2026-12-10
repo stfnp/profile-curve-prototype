@@ -48,6 +48,7 @@ from PySide6.QtWidgets import (QApplication, QGraphicsEllipseItem, QGraphicsItem
 import crashlog
 from constraints import (CONTINUABLE, KIND_OF_COUNT, RADIUS_QUANTITIES,
                          Constraint, Segment, as_text, is_continuous)
+from curvature import CurvatureBar, comb_items
 from dimensions import (AngleItem, AnnotationItem, ContinuityItem,
                         PositionItem, RadiusItem, annotation_items,
                         span_geometry)
@@ -676,7 +677,7 @@ class EditorWindow(QMainWindow):
         self.scene.setSceneRect(QRectF(-5000, -5000, 10000, 10000))
         self.view = ProfileView(self.scene, on_cursor=self._cursor,
                                 on_pick=self._picked,
-                                on_scale=self.rebuild_dimensions,
+                                on_scale=self._rescaled,
                                 on_edit=self.edit_dimension,
                                 on_menu=self.show_menu,
                                 on_nudge=self.nudge_dimension,
@@ -686,6 +687,11 @@ class EditorWindow(QMainWindow):
         self.filters = FilterBar(self.view, self.apply_filter)
         self.filters.move(12, 12)
         self.filters.raise_()
+        # the same idea in the opposite corner: that one picks what of the
+        # DIMENSIONS to show, this one shows what they came to
+        self.comb = CurvatureBar(self.view, self.rebuild_comb)
+        self.comb.raise_()
+        self.comb_items = []
         self.seg_items = []
         self.node_items = []
         self.dim_items = []
@@ -1709,6 +1715,7 @@ class EditorWindow(QMainWindow):
         """Recreate the items. Only on a model change -- never on selection,
         which would delete the very item whose click is being handled."""
         self.scene.clear()
+        self.comb_items = []        # scene.clear() has already taken these
         self.seg_items = []
         self.node_items = []
         self.turn_items = []
@@ -1752,7 +1759,24 @@ class EditorWindow(QMainWindow):
         self.scene.addItem(self.add_item)
         self.place_add_button()
 
+        self.rebuild_comb()
         self.rebuild_dimensions()
+
+    def _rescaled(self):
+        """A zoom: everything laid out in pixels has to be laid out again."""
+        self.rebuild_comb()
+        self.rebuild_dimensions()
+
+    def rebuild_comb(self):
+        """The curvature comb, if it is switched on. Cheap enough to redo."""
+        for item in self.comb_items:
+            self.scene.removeItem(item)
+        self.comb_items = []
+        if not self.comb.shows():
+            return
+        for item in comb_items(self.model.solved, self.view.px):
+            self.scene.addItem(item)
+            self.comb_items.append(item)
 
     def rebuild_dimensions(self):
         """Dimensions only -- they are laid out in pixels, so a zoom moves them."""
