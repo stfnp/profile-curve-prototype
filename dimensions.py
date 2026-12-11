@@ -315,8 +315,12 @@ class LengthItem(AnnotationItem):
     def boundingRect(self):
         xs = [p.x() for p in self.points + self.ends]
         ys = [p.y() for p in self.points + self.ends]
+        # 12, not 8: a tick runs TICK_OVER_PX past the dimension line and the
+        # hit outline puts half its width around that again, and Qt never
+        # asks shape() about a point outside this box
         return QRectF(min(xs), min(ys), max(xs) - min(xs),
-                      max(ys) - min(ys)).united(self.label_rect()).adjusted(-8, -8, 8, 8)
+                      max(ys) - min(ys)).united(
+                          self.label_rect()).adjusted(-12, -12, 12, 12)
 
     def shape(self):
         path = QPainterPath()
@@ -330,7 +334,14 @@ class LengthItem(AnnotationItem):
         stroker = QPainterPathStroker()
         stroker.setWidth(10.0)
         path.addPath(stroker.createStroke(line))
-        path.addPath(stroker.createStroke(self.reference_path()))
+        # BOTH ticks, not just the reference one. Only that one can be
+        # dragged, but clicking is not dragging: a line that is drawn is a
+        # line the user will aim at, and one that quietly refuses the click
+        # just reads as the mark being hard to hit.
+        for which in (0, 1):
+            tick = QPainterPath(self._witness(which)[0])
+            tick.lineTo(self._witness(which)[1])
+            path.addPath(stroker.createStroke(tick))
         return path
 
     def paint(self, painter, option, widget=None):
@@ -1158,6 +1169,20 @@ class AngleItem(AnnotationItem):
         stroker.setWidth(10.0)
         path.addPath(stroker.createStroke(self._arc_path()))
         path.addPath(stroker.createStroke(self.tangent_path()))
+        # The two rays the angle is BETWEEN, and the leader's last run.
+        # tangent_path is deliberately only the part that can be dragged to
+        # re-reference, so on its own it left the most prominent lines of
+        # this mark -- the ones a user aims at first -- taking no clicks.
+        _, datum_end, tangent_end = self._ends()
+        rays = QPainterPath(self.to_at)
+        rays.lineTo(datum_end)
+        rays.moveTo(self.to_at)
+        rays.lineTo(tangent_end)
+        if self._leads():
+            _, _, turn, here = self._leader_points()
+            rays.moveTo(turn)
+            rays.lineTo(here)
+        path.addPath(stroker.createStroke(rays))
         return path
 
     def paint(self, painter, option, widget=None):
@@ -1497,9 +1522,15 @@ class PositionItem(AnnotationItem):
         stroker = QPainterPathStroker()
         stroker.setWidth(10.0)
         path.addPath(stroker.createStroke(line))
-        witness = self.reference_path()
-        if witness is not None:
-            path.addPath(stroker.createStroke(witness))
+        # both witness lines; only the reference one is draggable, but both
+        # are drawn, so both have to take a click
+        for which in (0, 1):
+            witness = self._witness(which)
+            if witness is None:
+                continue
+            run = QPainterPath(witness[0])
+            run.lineTo(witness[1])
+            path.addPath(stroker.createStroke(run))
         return path
 
     def paint(self, painter, option, widget=None):
