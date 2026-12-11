@@ -38,11 +38,11 @@ a minus on the sine.
 import math
 
 import numpy as np
-from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import (QBrush, QColor, QFont, QFontMetricsF,
-                           QPainterPath, QPainterPathStroker, QPen,
-                           QPolygonF)
-from PySide6.QtWidgets import QGraphicsItem
+from PySide6.QtCore import QPoint, QPointF, QRectF, Qt
+from PySide6.QtGui import (QBrush, QColor, QFont, QFontMetricsF, QPainter,
+                           QPainterPath, QPainterPathStroker, QPen, QPixmap,
+                           QPolygonF, QTransform)
+from PySide6.QtWidgets import QGraphicsEffect, QGraphicsItem
 
 from constraints import (CONTINUABLE, RADIUS_QUANTITIES, as_text,
                          is_continuous, plan, to_radius)
@@ -63,9 +63,71 @@ LINE_GRAB_PX = 7.0        # how wide a draggable line is to grab, in pixels
 HANDLE_STOP_PX = 16.0     # ... and how far short of the curve a radius arrow stops
 BADGE_PX = 16.0           # how far off the curve the continuity badge sits
 BADGE_R = 8.0             # half its hit area
-NORMAL = QColor("#5b6472")
-HIGHLIGHT = QColor("#11418c")
-PICKED = QColor(17, 65, 140, 38)     # the wash behind the one mark that is picked
+NORMAL = QColor("#5b6472")           # an ordinary mark
+HIGHLIGHT = QColor("#11418c")        # belongs to the selected segment
+# Pale, not the ink's own navy: the halo sits under lines and labels that
+# are themselves dark blue, and a surround of the same hue thickens them
+# into a smear instead of setting them off. Light enough to read as paper
+# catching the light, dark enough to find.
+GLOW = QColor(140, 190, 245, 22)     # the halo around the mark that is picked
+GLOW_PX = 5.0                        # how far it reaches, in pixels
+GLOW_RINGS = 3                       # how many rings of stamps fill that out
+GLOW_STEPS = 16                      # and how many stamps go round each ring
+
+
+def _ring_offsets():
+    """Where to stamp the tinted copies: a filled disc, not an outline."""
+    out = []
+    for ring in range(1, GLOW_RINGS + 1):
+        r = GLOW_PX * ring / GLOW_RINGS
+        for step in range(GLOW_STEPS):
+            a = 2.0 * math.pi * step / GLOW_STEPS
+            out.append((r * math.cos(a), r * math.sin(a)))
+    return out
+
+
+GLOW_AT = _ring_offsets()
+
+
+class Halo(QGraphicsEffect):
+    """A soft surround for the mark that is picked.
+
+    Qt's own drop shadow blurs the source's alpha, and these lines are a
+    hair over a pixel wide: spread over any useful distance there is almost
+    nothing left of them. Measured, that came out at a median of 12 of 255
+    against the old wash's flat 30 -- which is why it looked like nothing
+    had happened. So this does not blur the mark, it STAMPS it: a tinted
+    copy of whatever the mark painted, laid down at a ring of offsets
+    around the original. Thin lines keep their weight that way, and the
+    wash ends up hugging every line the mark draws rather than the few the
+    mouse can grab.
+    """
+
+    def boundingRectFor(self, rect):
+        return rect.adjusted(-GLOW_PX, -GLOW_PX, GLOW_PX, GLOW_PX)
+
+    def draw(self, painter):
+        offset = QPoint()        # PySide6 fills this in for us
+        source = self.sourcePixmap(Qt.DeviceCoordinates, offset)
+        if source.isNull():
+            return
+        tinted = QPixmap(source.size())
+        tinted.setDevicePixelRatio(source.devicePixelRatio())
+        tinted.fill(Qt.transparent)
+        into = QPainter(tinted)
+        into.drawPixmap(0, 0, source)
+        # keep the mark's own silhouette, throw its colours away
+        into.setCompositionMode(QPainter.CompositionMode_SourceIn)
+        into.fillRect(tinted.rect(), GLOW)
+        into.end()
+        painter.save()
+        painter.setWorldTransform(QTransform())      # the pixmap is in device
+        painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        for dx, dy in GLOW_AT:
+            painter.drawPixmap(QPointF(offset.x() + dx, offset.y() + dy),
+                               tinted)
+        painter.drawPixmap(offset, source)           # the mark itself, on top
+        painter.restore()
 FONT_PT = 8
 BADGE_FONT_PT = 12
 
@@ -82,7 +144,7 @@ class AnnotationItem(QGraphicsItem):
         self.slot = slot
         self.editable = editable
         self.selected = False     # belongs to the selected segment
-        self.picked = False       # IS the selection, and what Delete takes
+        self._picked = False      # IS the selection, and what Delete takes
         self.setFlag(QGraphicsItem.ItemIgnoresTransformations, True)
         self.setAcceptHoverEvents(True)
         self.setZValue(6)
@@ -91,21 +153,36 @@ class AnnotationItem(QGraphicsItem):
     def color(self):
         return HIGHLIGHT if self.selected else NORMAL
 
-    def draw_picked(self, painter):
-        """A wash over the whole mark when it is the one selected.
+    @property
+    def picked(self):
+        return self._picked
 
-        Drawn from shape(), the same outline that decides what the mouse can
-        hit, so every kind of mark gets the same treatment from one place and
-        a new one needs no code here. Colour is already saying which segment a
-        mark belongs to, so being picked says itself a different way.
+    @picked.setter
+    def picked(self, value):
+        """Being the selection shows as a halo around the whole mark.
+
+        It used to be a wash laid over shape(), and shape() is the outline
+        the mouse can hit -- so it fell on the label and the dimension line
+        and left the witness lines, the ticks and the leader out of it,
+        reading as "these parts are the selection" rather than "this mark
+        is". A glow is the fix rather than a different line colour because
+        these lines are a hair over a pixel wide: too little of them for a
+        hue to carry, where a halo around them has room to be seen.
+
+        Qt blurs what the item actually painted, so every line is wrapped
+        without any mark having to describe its own outline -- which is the
+        same reason the wash reached for shape() in the first place, and
+        the reason it got the wrong one.
         """
-        if not self.picked:
+        value = bool(value)
+        if value == self._picked:
             return
-        painter.save()
-        painter.setPen(Qt.NoPen)
-        painter.setBrush(QBrush(PICKED))
-        painter.drawPath(self.shape())
-        painter.restore()
+        self._picked = value
+        if value:
+            self.setGraphicsEffect(Halo())
+        else:
+            self.setGraphicsEffect(None)
+        self.update()
 
     def grab_at(self, local):
         """Which part of the mark a point in item coordinates can drag.
@@ -257,7 +334,6 @@ class LengthItem(AnnotationItem):
         return path
 
     def paint(self, painter, option, widget=None):
-        self.draw_picked(painter)
         color = self.color
         pen = QPen(color)
         pen.setWidthF(1.1)
@@ -343,7 +419,6 @@ class ContinuityItem(AnnotationItem):
         super().hoverMoveEvent(event)
 
     def paint(self, painter, option, widget=None):
-        self.draw_picked(painter)
         font = QFont()
         font.setPointSize(BADGE_FONT_PT)
         font.setBold(True)
@@ -466,7 +541,6 @@ class RadiusItem(AnnotationItem):
         return path
 
     def paint(self, painter, option, widget=None):
-        self.draw_picked(painter)
         color = self.color
         (ux, uy), tail, box = self.geometry()
         head = QPointF(0.0, 0.0)
@@ -1087,7 +1161,6 @@ class AngleItem(AnnotationItem):
         return path
 
     def paint(self, painter, option, widget=None):
-        self.draw_picked(painter)
         color = self.color
         stub_end, datum_end, tangent_end = self._ends()
         start, sweep = self._arc_span()
@@ -1430,7 +1503,6 @@ class PositionItem(AnnotationItem):
         return path
 
     def paint(self, painter, option, widget=None):
-        self.draw_picked(painter)
         color = self.color
         pen = QPen(color)
         pen.setWidthF(1.1)
