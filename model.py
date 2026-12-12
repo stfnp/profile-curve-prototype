@@ -48,7 +48,7 @@ PAD_ORDER = {
     "arc":    ("radius", "length", "angle", "x", "y"),
     "spiral": ("radius_start", "radius_end", "length", "angle", "x", "y"),
 }
-DEFAULT_LENGTH = 20.0        # for the very first segment, in model units
+DEFAULT_LENGTH = 100.0       # for the very first segment, in model units
 
 # A segment said in quantities that no rigid motion can change: its length,
 # and the curvature at each end. Every one of these is a linear row in the

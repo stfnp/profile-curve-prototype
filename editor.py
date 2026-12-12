@@ -73,7 +73,7 @@ HANDLE = QColor("#111827")           # the turn lever: furniture, not geometry
 ADD = QColor("#1f9d55")              # the "+" that adds a segment
 
 PX_PER_GRID = 48          # aim for roughly this many pixels between grid lines
-START_SCALE = 8.0         # pixels per model unit on opening
+START_SPAN = 500.0        # model units across the view on opening
 NODE_PX = 4.0             # node dot radius, in pixels, at any zoom
 TARGET_PX = 7.0           # ... and while it is a drop target for a reference
 TARGET = QColor("#2f7fd4")
@@ -429,7 +429,7 @@ class ProfileView(QGraphicsView):
         self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.setBackgroundBrush(BG)
         self.setMouseTracking(True)
-        self.scale(START_SCALE, -START_SCALE)     # model y points up
+        self.reset_zoom()
 
     @property
     def px(self):
@@ -645,11 +645,22 @@ class ProfileView(QGraphicsView):
                 return
         super().keyPressEvent(event)
 
+    def reset_zoom(self):
+        """Scale so START_SPAN model units span the view, y pointing up.
+
+        Asked from the viewport rather than fixed, because what "500 units
+        across" means in pixels depends on how wide the view actually is --
+        and that is not settled until the window has been shown, which is why
+        the window asks again then.
+        """
+        scale = max(self.viewport().width(), 1) / START_SPAN
+        self.resetTransform()
+        self.scale(scale, -scale)
+
     def fit(self, rect=None):
         """Fit `rect` (model coords), keeping the y flip and equal scale."""
         if rect is None or rect.isEmpty():
-            self.resetTransform()
-            self.scale(START_SCALE, -START_SCALE)
+            self.reset_zoom()
             self.centerOn(0.0, 0.0)
             self._scaled()
             return
@@ -744,7 +755,23 @@ class EditorWindow(QMainWindow):
             bar.valueChanged.connect(lambda _: self._place_editor())
 
         self.view.fit()
+        self._zoomed_on_show = False
         self.refresh()
+
+    def showEvent(self, event):
+        """Set the opening zoom again, now that the view has its real width.
+
+        At construction the viewport is still at its layout guess, so the
+        scale picked there puts the wrong number of units across. Only the
+        first show does this, and only while the profile is empty: after that
+        the zoom is the user's, and a window merely being re-shown must not
+        throw it away.
+        """
+        super().showEvent(event)
+        if not self._zoomed_on_show:
+            self._zoomed_on_show = True
+            if not self.model.segments:
+                self.view.fit()
 
     # ---- the panel --------------------------------------------------------
 
@@ -812,7 +839,6 @@ class EditorWindow(QMainWindow):
     # ---- edits ------------------------------------------------------------
 
     def _insert_at(self, at):
-        was_empty = not self.model.segments
         err = self.model.insert(at, self.model.default_segment(at))
         if err:
             self.hint.setText(err)
@@ -821,8 +847,6 @@ class EditorWindow(QMainWindow):
                           f"position {at} -- add dimensions to change "
                           f"what it is")
         self.table.selectRow(at)
-        if was_empty:
-            self.view.fit(self._bounds())
 
     def _delete(self):
         """Delete the selected measurement, or else the selected segment.
