@@ -32,6 +32,14 @@ put and the rest of the profile follows without turning. Turning the exit
 direction is then a gesture of its own -- aim="turn" -- which holds the node
 and moves the direction, the same three numbers divided the other way.
 
+A drag may also be asked to hold the segment's LENGTH. That is one more row of
+the same kind, and it costs one of those numbers wherever it is not already
+implied. An arc has one left and its grabbed point then slides along a
+one-parameter family -- bending tighter or looser at a fixed arclength, which
+is what an inextensible strip does. A spiral has two, and gives up holding its
+exit direction to pay for it, so the profile downstream pivots. A line has
+none: a line's length IS its shape, and that drag is refused.
+
 The arithmetic is done in the solver's own unknowns, (L, dtheta, A), where
 every constraint except x and y is a linear row -- the same rows solve_segment
 builds. Type and frozen constraints pin some rows; what is left is an affine
@@ -81,6 +89,20 @@ def _row(key, target, theta_in):
     if key == "kappa_start":                # k0 = target
         return (-target, 1.0, -1.0, 0.0)
     return None
+
+
+def _null(rows):
+    """The directions left to move in once every row is held still.
+
+    u0 already satisfies all of them -- it IS the current solution -- so the
+    null space is the whole of what a drag may search.
+    """
+    if not rows:
+        return np.eye(3)                # a turn drag holds nothing still
+    matrix = np.array([r[:3] for r in rows], dtype=float).reshape(len(rows), 3)
+    _, sv, vt = np.linalg.svd(matrix)
+    rank = int(np.sum(sv > RANK_TOL * max(1.0, sv[0])))
+    return vt[rank:].T
 
 
 def free_slots(segment, at):
@@ -184,12 +206,14 @@ class Drag:
     purely local search cannot cross from one way round a circle to the other.
     """
 
-    def __init__(self, start, segments, solved, i, fraction, aim="point"):
+    def __init__(self, start, segments, solved, i, fraction, aim="point",
+                 keep_length=False):
         self.reason = None            # why nothing can move, if so
         self.slots = []               # the constraint slots this drag writes
         self.i, self.fraction = i, fraction
         self.aim = aim                # "point": move it. "turn": turn it.
         self.holds_turn = False
+        self.keep_length = bool(keep_length)
         self.segments, self.start, self.solved = segments, start, solved
         if not 0 <= i < len(solved):
             self.reason = "that segment has not been solved"
@@ -226,28 +250,43 @@ class Drag:
         # the exit direction. dtheta is the second unknown, so that is the
         # row (0, 1, 0) -- as linear as any constraint the solver is given.
         if aim == "turn":
+            if keep_length:
+                # three residuals -- the node in x and y, and the direction --
+                # want three numbers, and the length has taken one of them
+                self.reason = ("turning the end of a segment spends all three "
+                               "of its numbers, so there is none left over to "
+                               "hold the length with")
+                return
             if len(movable) != 3:
                 self.reason = ("turning the end of a segment needs three "
                                f"numbers to spend, and this one has "
                                f"{len(movable)}")
                 return
-        elif len(movable) == 3:
+        elif len(movable) == 3 and not keep_length:
             self.holds_turn = True
             rows.append((0.0, 1.0, 0.0, float(self.u0[1])))
 
-        # u0 already satisfies every one of those rows -- it IS the current
-        # solution -- so the only thing left to find is the null space
-        matrix = np.array([r[:3] for r in rows],
-                          dtype=float).reshape(len(rows), 3)
-        if len(rows):
-            _, sv, vt = np.linalg.svd(matrix)
-            rank = int(np.sum(sv > RANK_TOL * max(1.0, sv[0])))
-            self.basis = vt[rank:].T
-        else:
-            self.basis = np.eye(3)          # a turn drag holds nothing still
+        self.basis = _null(rows)
         if self.basis.shape[1] != len(movable) - (1 if self.holds_turn else 0):
             self.reason = "this segment's dimensions repeat each other"
             return
+
+        # Holding the length is one more row, (1, 0, 0) -- the same row a
+        # 'length' constraint lowers to. It goes in AFTER the count above so
+        # that check still means what it says: a length already pinned by a
+        # held constraint adds no rank, and a row folded in earlier would make
+        # that read as the segment's dimensions repeating each other.
+        if keep_length:
+            rows.append((1.0, 0.0, 0.0, float(self.u0[0])))
+            self.basis = _null(rows)
+            if not self.basis.shape[1]:
+                self.reason = (
+                    "a line's length is its shape -- hold it and there is "
+                    "nothing left for a drag to move"
+                    if segments[i].kind == "line" else
+                    "every number this segment has left goes on holding its "
+                    "length, so nothing can move")
+                return
         self.slots = movable
 
     def __bool__(self):
@@ -411,6 +450,12 @@ class Drag:
         want = _point(self.st, u, self.fraction)
         here = grab_point(got, self.fraction)
         if math.dist(here, want) > FAITHFUL_TOL * max(1.0, abs(u[0])):
+            return None
+        # and the length, which the grabbed point does not pin on its own:
+        # a shape that agrees about the point while being a different length
+        # is the fold under another name, and when the gesture is holding the
+        # length it is the one thing it promised not to change
+        if abs(float(got.L) - float(u[0])) > FAITHFUL_TOL * max(1.0, abs(u[0])):
             return None
         # and the same for where it ends up pointing: a turn is a gesture of
         # its own now, and a shape that agrees about the point while winding

@@ -16,6 +16,9 @@ given ItemIgnoresTransformations.
     Home          fit the profile
     drag a node   move it; on a spiral the direction out of it is held
     drag a lever  turn the direction out of a node, leaving it where it is
+    Shift+drag    the same, but the grabbed segment keeps its arclength: an
+                  arc then bends tighter or looser instead of following the
+                  cursor freely, and a line, whose length IS its shape, says so
     Ctrl+drag     the same, but everything downstream is held in its shape
                   and carried along; the dimensions that say where it SITS
                   are re-measured, the ones that say what SHAPE it is are not
@@ -890,18 +893,21 @@ class EditorWindow(QMainWindow):
             # long as it runs, and changing it halfway would mean the shape
             # held was measured off a profile that has already moved
             rigid = bool(self.view.drag_mods & Qt.ControlModifier)
+            keep = bool(self.view.drag_mods & Qt.ShiftModifier)
             if kind == "add":
                 return False        # it arms so a click reaches it on release
             if kind == "node":
                 # the node is the END of the segment before it, and moving it
                 # is that segment reshaped to finish somewhere else
-                return self._shape_drag_start(what - 1, 1.0, rigid=rigid)
+                return self._shape_drag_start(what - 1, 1.0, rigid=rigid,
+                                              keep_length=keep)
             if kind == "turn":
                 # the node stays; what moves is the way the curve leaves it
                 return self._shape_drag_start(what.segment, 1.0, aim="turn",
-                                              rigid=rigid)
+                                              rigid=rigid, keep_length=keep)
             if kind == "shape":
-                return self._shape_drag_start(what, None, where, rigid=rigid)
+                return self._shape_drag_start(what, None, where, rigid=rigid,
+                                              keep_length=keep)
             item = what
             local = self.view.item_local(item, view_pos)
             which = item.grab_at(local) if local is not None else None
@@ -943,7 +949,7 @@ class EditorWindow(QMainWindow):
         return min(1.0, max(GRAB_ENDS, near))
 
     def _shape_drag_start(self, i, fraction, point=None, aim="point",
-                          rigid=False):
+                          rigid=False, keep_length=False):
         if i < 0:
             self.hint.setText("the profile starts here -- nothing before it "
                               "to reshape")
@@ -952,7 +958,8 @@ class EditorWindow(QMainWindow):
             return False
         if fraction is None:
             fraction = self._fraction_at(i, point)
-        drag = self.model.begin_shape(i, fraction, aim)
+        drag = self.model.begin_shape(i, fraction, aim,
+                                      keep_length=keep_length)
         if not drag:
             self.hint.setText(drag.reason)
             return False
@@ -965,16 +972,22 @@ class EditorWindow(QMainWindow):
                             "slots": set(drag.slots), "moved": False,
                             "warn": None, "aim": aim, "held": held}
         self.apply_filter()
-        names = ", ".join(self.model.segments[i].constraints[k].quantity
-                          for k in drag.slots)
+        # a held length is still a slot the drag writes, but it writes the
+        # number back unchanged, so naming it would promise a movement that
+        # cannot happen
+        names = ", ".join(q for q in
+                          (self.model.segments[i].constraints[k].quantity
+                           for k in drag.slots)
+                          if not (drag.keep_length and q == "length"))
+        kept = "with its length held, " if drag.keep_length else ""
         if rigid and not held:
             self.hint.setText(f"nothing after segment {i} to hold -- "
-                              f"dragging changes {names}")
+                              f"{kept}dragging changes {names}")
         elif held:
             self.hint.setText(
                 f"holding {held} segment{'' if held == 1 else 's'} after this "
-                f"one in shape -- {names} here, and whatever says where they "
-                f"sit is re-measured")
+                f"one in shape -- {kept}{names} here, and whatever says where "
+                f"they sit is re-measured")
         elif aim == "turn":
             self.hint.setText(f"turning the end of segment {i} -- the node "
                               f"stays put; {names} follow")
@@ -982,7 +995,7 @@ class EditorWindow(QMainWindow):
             self.hint.setText(f"dragging changes {names}, keeping the "
                               f"direction it leaves by")
         else:
-            self.hint.setText(f"dragging changes {names}")
+            self.hint.setText(f"{kept}dragging changes {names}")
         return True
 
     def _shape_drag_move(self, view_pos):
@@ -1022,6 +1035,11 @@ class EditorWindow(QMainWindow):
             self.hint.setText(f"segment {i} will not reach that while leaving "
                               f"at {math.degrees(end.theta):.2f} deg -- "
                               f"the lever at the node turns it")
+        elif state["warn"] is not None and state["drag"].keep_length:
+            # the slot count would be the wrong thing to quote here: one of
+            # those values is the length, and it is the one being held still
+            self.hint.setText(f"segment {i} will not reach that with its "
+                              f"length held -- all it can do is bend")
         elif state["warn"] is not None:
             self.hint.setText(f"segment {i} will not reach that -- "
                               f"{len(state['slots'])} value(s) to spend here")
@@ -1037,6 +1055,11 @@ class EditorWindow(QMainWindow):
                 f"{self.model.segments[i].constraints[k].quantity} "
                 f"{as_text(self.model.segments[i].constraints[k].value)}"
                 for k in sorted(state["slots"]))
+            # the readout shows every slot, length included, because watching
+            # that number sit still IS the feedback. Said once at the start
+            # it would be gone by now: the first move overwrites that hint.
+            if state["drag"].keep_length:
+                names += "  |  length held"
             self.hint.setText(names)
         if state["held"] and state["warn"] is None and message is None:
             self.hint.setText(self.hint.text() + self._held_note())
@@ -1072,6 +1095,8 @@ class EditorWindow(QMainWindow):
             f"{self.model.segments[i].constraints[k].quantity} = "
             f"{as_text(self.model.segments[i].constraints[k].value)}"
             for k in sorted(state["slots"]))
+        if state["drag"].keep_length:
+            names += "  |  length held"
         if rewrote:
             # say it plainly: these are numbers the user typed somewhere else,
             # and the gesture has just written over them

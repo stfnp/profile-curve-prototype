@@ -721,12 +721,14 @@ class ProfileModel:
             out.append(replace(candidate[j], constraints=cons))
         return out, solved, rewrote, broke
 
-    def begin_shape(self, i, fraction, aim="point"):
+    def begin_shape(self, i, fraction, aim="point", keep_length=False):
         """Take hold of segment i, a fraction of the way along it.
 
         `aim` says what the gesture moves: "point" puts the grabbed point
         where the cursor is, "turn" holds it still and points the end of the
-        segment at the cursor instead.
+        segment at the cursor instead. `keep_length` holds the segment's
+        arclength while it moves, which costs the gesture one of its numbers
+        and so changes what it can reach -- see shaping.py.
 
         The grab is built once and kept for the whole gesture. Nothing
         upstream of the segment can move while it runs, so the hold stays
@@ -734,7 +736,8 @@ class ProfileModel:
         from the last one makes the drag path-independent: go out and come
         back and the profile is exactly where it began.
         """
-        return Drag(self.start, self.segments, self.solved, i, fraction, aim)
+        return Drag(self.start, self.segments, self.solved, i, fraction, aim,
+                    keep_length=keep_length)
 
     def live_shape(self, drag, target):
         """Try a drag position. Adopts it if the whole profile still solves.

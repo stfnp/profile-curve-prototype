@@ -2,7 +2,7 @@
 
 A prototype for designing bow limb profiles as a chain of segments, constrained by user-defined dimensions.
 
-![Screenshot](screenshot.png)
+![Screenshot](screenshot1.png)
 
 ## Usage
 
@@ -27,3 +27,9 @@ A prototype for designing bow limb profiles as a chain of segments, constrained 
 - Dimensions can be assigned a different node as their point of reference either by dragging the left of the dimension graphic onto a different node or via the dropdowns on the bottom left. A segment's dimensions can only refer to nodes that come before it, never after.
 
 - Segments and nodes can be dragged with the mouse to interactively change the shape of the curve. This updates the dimensions of the selected segment automatically, but only if the desired change is compatible with the dimensions of the subsequent segments. Holding `Ctrl` while dragging ignores compatibility with subsequent segments and instead updates their dimensions accordingly.
+
+## Examples
+
+### Reflex-deflex profile, with specified maximum reflex and deflex
+
+![Screenshot](screenshot1.png)
